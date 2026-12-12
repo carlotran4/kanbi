@@ -1,6 +1,6 @@
 module github.com/carlotran4/kanbi
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/MakeNowJust/heredoc v1.0.0
