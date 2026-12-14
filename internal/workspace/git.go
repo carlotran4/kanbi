@@ -90,11 +90,17 @@ func (g Git) CurrentBranch(ctx context.Context, dir string) (string, error) {
 // IsClean reports whether porcelain-v1 status has no tracked or normal
 // untracked changes.
 func (g Git) IsClean(ctx context.Context, dir string) (bool, error) {
-	out, err := g.run(ctx, dir, "status", "--porcelain=v1", "--untracked-files=normal")
+	out, err := g.porcelainStatus(ctx, dir)
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(out) == "", nil
+}
+
+// porcelainStatus reports worktree changes without saving Git's optional
+// stat-cache refresh, which would contend with writers in the same checkout.
+func (g Git) porcelainStatus(ctx context.Context, dir string) (string, error) {
+	return g.run(ctx, dir, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal")
 }
 
 // InspectSource resolves repository identity and the launch subdirectory.
@@ -224,11 +230,12 @@ func (g Git) Observe(ctx context.Context, worktreePath, sourceBranch string) (Ob
 	if err != nil {
 		return Observation{}, err
 	}
-	status, err := g.run(ctx, worktreePath, "status", "--porcelain=v1", "--untracked-files=normal")
+	status, err := g.porcelainStatus(ctx, worktreePath)
 	if err != nil {
 		return Observation{}, err
 	}
-	conflictOut, err := g.run(ctx, worktreePath, "diff", "--name-only", "--diff-filter=U")
+	// Git diff can refresh the index even with --no-optional-locks.
+	conflictOut, err := g.run(ctx, worktreePath, "--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return Observation{}, err
 	}
