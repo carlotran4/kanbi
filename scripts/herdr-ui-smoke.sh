@@ -23,15 +23,15 @@ trap cleanup EXIT
 "$UI" start
 
 frame_has() {
-  local expected="$1" frame
+  local expected="$1" forbidden="${2:-}" frame
   for attempt in {1..30}; do
     frame="$("$UI" capture)"
-    if [[ "$frame" == *"$expected"* ]]; then
+    if [[ "$frame" == *"$expected"* && ( -z "$forbidden" || "$frame" != *"$forbidden"* ) ]]; then
       return 0
     fi
     sleep 0.1
   done
-  printf 'Missing frame text: %s\n%s\n' "$expected" "$frame" >&2
+  printf 'Expected frame text: %s; unexpected text must be absent: %s\n%s\n' "$expected" "${forbidden:-<none>}" "$frame" >&2
   return 1
 }
 frame_has 'Select board'
@@ -45,11 +45,20 @@ frame_has 'Select board'
 frame_has 'KANBI / AGENT-KANBAN'
 "$UI" key e Home
 frame_has 'editing title'
+# Herdr acknowledging input is not the same as Kanbi rendering the new draft.
 "$UI" text 'Herdr UI smoke X'
-"$UI" key Backspace C-s
-frame_has 'Herdr UI smoke'
+frame_has 'Herdr UI smoke X'
+"$UI" key Backspace
+frame_has 'Herdr UI smoke' 'Herdr UI smoke X'
+"$UI" key C-s
+# A title in the editor is not evidence that the save has finished.
+frame_has 'updated T-' 'editing title'
 DB="$("$UI" fixture-path)"
-[[ "$(sqlite3 "$DB" "select count(*) from tickets where title like 'Herdr UI smoke %';")" == 1 ]]
+saved_count="$(sqlite3 "$DB" "select count(*) from tickets where title like 'Herdr UI smoke %' and title not like 'Herdr UI smoke X%';")"
+if [[ "$saved_count" != 1 ]]; then
+  printf 'Expected one saved smoke title after Backspace, found %s\n' "$saved_count" >&2
+  exit 1
+fi
 # Changing inherited context must not redirect a recorded fixture to another server.
 HERDR_SOCKET_PATH="$WORK/absent.sock" HERDR_SESSION=absent HERDR_PANE_ID=absent "$UI" capture >"$WORK/frame.txt"
 "$UI" capture --ansi >"$WORK/frame.ansi"
