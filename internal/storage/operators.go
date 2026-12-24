@@ -11,6 +11,15 @@ import (
 	"time"
 )
 
+func migrateFreshEachWake(ctx context.Context, tx *sql.Tx) error {
+	cols, err := tableColumns(ctx, tx, "operators")
+	if err != nil || cols["fresh_each_wake"] {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "alter table operators add column fresh_each_wake integer not null default 0")
+	return err
+}
+
 // Operators own ordinary session attempts without owning tickets or boards.
 func migrateOperators(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `create table if not exists operators (
@@ -114,6 +123,7 @@ type Operator struct {
 	Cron            string     `json:"cron"`
 	Timezone        string     `json:"timezone"`
 	ScheduledPrompt string     `json:"scheduled_prompt"`
+	FreshEachWake   bool       `json:"fresh_each_wake"`
 	SchedulePaused  bool       `json:"schedule_paused"`
 	NextWake        *time.Time `json:"next_wake"`
 	LastWake        *time.Time `json:"last_wake"`
@@ -121,10 +131,10 @@ type Operator struct {
 	DeletedAt       *time.Time `json:"deleted_at"`
 }
 
-const operatorSelect = `select id,name,harness,cwd,cron,timezone,scheduled_prompt,schedule_paused,next_wake,last_wake,last_error,deleted_at from operators`
+const operatorSelect = `select id,name,harness,cwd,cron,timezone,scheduled_prompt,fresh_each_wake,schedule_paused,next_wake,last_wake,last_error,deleted_at from operators`
 
 func scanOperator(row messageScanner) (o Operator, err error) {
-	err = row.Scan(&o.ID, &o.Name, &o.Harness, &o.CWD, &o.Cron, &o.Timezone, &o.ScheduledPrompt, &o.SchedulePaused, &o.NextWake, &o.LastWake, &o.LastError, &o.DeletedAt)
+	err = row.Scan(&o.ID, &o.Name, &o.Harness, &o.CWD, &o.Cron, &o.Timezone, &o.ScheduledPrompt, &o.FreshEachWake, &o.SchedulePaused, &o.NextWake, &o.LastWake, &o.LastError, &o.DeletedAt)
 	return
 }
 func (s *Store) Operator(ctx context.Context, id int64) (Operator, error) {
@@ -156,7 +166,7 @@ func (s *Store) CreateOperator(ctx context.Context, o Operator) (Operator, error
 		return o, errors.New("unsupported operator harness")
 	}
 	now := time.Now().UTC()
-	r, err := s.db.ExecContext(ctx, `insert into operators(name,harness,cwd,cron,timezone,scheduled_prompt,next_wake,created_at,updated_at) values(?,?,?,?,?,?,?,?,?)`, o.Name, o.Harness, o.CWD, o.Cron, o.Timezone, o.ScheduledPrompt, o.NextWake, now, now)
+	r, err := s.db.ExecContext(ctx, `insert into operators(name,harness,cwd,cron,timezone,scheduled_prompt,fresh_each_wake,next_wake,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?)`, o.Name, o.Harness, o.CWD, o.Cron, o.Timezone, o.ScheduledPrompt, o.FreshEachWake, o.NextWake, now, now)
 	if err != nil {
 		return o, err
 	}
@@ -164,7 +174,7 @@ func (s *Store) CreateOperator(ctx context.Context, o Operator) (Operator, error
 	return o, err
 }
 func (s *Store) UpdateOperator(ctx context.Context, o Operator) error {
-	r, e := s.db.ExecContext(ctx, `update operators set name=?,cwd=?,cron=?,timezone=?,scheduled_prompt=?,next_wake=?,updated_at=? where id=? and deleted_at is null and harness=?`, o.Name, o.CWD, o.Cron, o.Timezone, o.ScheduledPrompt, o.NextWake, time.Now().UTC(), o.ID, o.Harness)
+	r, e := s.db.ExecContext(ctx, `update operators set name=?,cwd=?,cron=?,timezone=?,scheduled_prompt=?,fresh_each_wake=?,next_wake=?,updated_at=? where id=? and deleted_at is null and harness=?`, o.Name, o.CWD, o.Cron, o.Timezone, o.ScheduledPrompt, o.FreshEachWake, o.NextWake, time.Now().UTC(), o.ID, o.Harness)
 	return requireAffected(r, e)
 }
 func (s *Store) PauseOperator(ctx context.Context, id int64, paused bool, next *time.Time) error {
@@ -194,6 +204,10 @@ func (s *Store) OperatorSession(ctx context.Context, id int64) (Session, bool, e
 	return s.sessionByQuery(ctx, sessionSelectSQL+` where operator_id=? order by id desc limit 1`, id)
 }
 func (s *Store) ClaimOperatorSession(ctx context.Context, id int64, ses Session) (int64, error) {
+	return s.ClaimOperatorWakeSession(ctx, id, ses, 0)
+}
+
+func (s *Store) ClaimOperatorWakeSession(ctx context.Context, id int64, ses Session, wakeID int64) (int64, error) {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return 0, e
@@ -218,6 +232,17 @@ func (s *Store) ClaimOperatorSession(ctx context.Context, id int64, ses Session)
 	sid, e := r.LastInsertId()
 	if e != nil {
 		return 0, e
+	}
+	// Bind the pending wake atomically so a retry after launch but before
+	// mailbox insertion does not rotate the same conversation twice.
+	if wakeID != 0 {
+		r, e = tx.ExecContext(ctx, `update operator_wakeups set session_id=?,error='' where id=? and operator_id=? and state='pending' and exists(select 1 from operators where id=? and schedule_paused=0 and fresh_each_wake=1)`, sid, wakeID, id, id)
+		if e != nil {
+			return 0, e
+		}
+		if n, _ := r.RowsAffected(); n != 1 {
+			return 0, errors.New("scheduled Operator wake no longer eligible")
+		}
 	}
 	return sid, tx.Commit()
 }
@@ -253,7 +278,13 @@ func (s *Store) OperatorTicket(ctx context.Context, id int64) (Ticket, error) {
 	return t, nil
 }
 
+func (s *Store) DeferOperatorWake(ctx context.Context, id int64, reason string) error {
+	_, err := s.db.ExecContext(ctx, `update operator_wakeups set error=? where id=? and state='pending' and error<>?`, reason, id, reason)
+	return err
+}
+
 type OperatorWakeup struct {
+	SessionID  int64     `json:"-"`
 	ID         int64     `json:"id"`
 	OperatorID int64     `json:"operator_id"`
 	Reason     string    `json:"reason"`
@@ -274,7 +305,7 @@ func (s *Store) QueueOperatorWake(ctx context.Context, id int64, reason, prompt 
 	return r.LastInsertId()
 }
 func (s *Store) OperatorWakeups(ctx context.Context, id int64) ([]OperatorWakeup, error) {
-	rows, e := s.db.QueryContext(ctx, `select id,operator_id,reason,prompt,due_at,state,error from operator_wakeups where operator_id=? order by id`, id)
+	rows, e := s.db.QueryContext(ctx, `select id,operator_id,reason,prompt,due_at,state,error,coalesce(session_id,0) from operator_wakeups where operator_id=? order by id`, id)
 	if e != nil {
 		return nil, e
 	}
@@ -282,7 +313,7 @@ func (s *Store) OperatorWakeups(ctx context.Context, id int64) ([]OperatorWakeup
 	out := []OperatorWakeup{}
 	for rows.Next() {
 		var w OperatorWakeup
-		if e = rows.Scan(&w.ID, &w.OperatorID, &w.Reason, &w.Prompt, &w.DueAt, &w.State, &w.Error); e != nil {
+		if e = rows.Scan(&w.ID, &w.OperatorID, &w.Reason, &w.Prompt, &w.DueAt, &w.State, &w.Error, &w.SessionID); e != nil {
 			return nil, e
 		}
 		out = append(out, w)
@@ -340,7 +371,7 @@ func (s *Store) EnqueueOperatorWakeMessage(ctx context.Context, w OperatorWakeup
 		return e
 	}
 	defer tx.Rollback()
-	r, e := tx.ExecContext(ctx, `update operator_wakeups set state='queued' where id=? and state='pending' and exists(select 1 from operators o where o.id=operator_id and o.deleted_at is null and (o.schedule_paused=0 or operator_wakeups.reason='run now'))`, w.ID)
+	r, e := tx.ExecContext(ctx, `update operator_wakeups set state='queued',error='' where id=? and state='pending' and exists(select 1 from operators o where o.id=operator_id and o.deleted_at is null and (o.schedule_paused=0 or operator_wakeups.reason='run now'))`, w.ID)
 	if e != nil {
 		return e
 	}

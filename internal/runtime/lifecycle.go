@@ -29,11 +29,12 @@ const (
 )
 
 type lifecycleRequest struct {
-	Ticket     storage.Ticket
-	SendPrompt bool
-	StartFresh bool
-	CLI        bool
-	Branch     string
+	OperatorWakeID int64
+	Ticket         storage.Ticket
+	SendPrompt     bool
+	StartFresh     bool
+	CLI            bool
+	Branch         string
 }
 
 type lifecycleDecision = session.Decision
@@ -178,7 +179,7 @@ func (l ticketLifecycle) Execute(ctx context.Context, req lifecycleRequest) erro
 	case lifecycleActionRepair:
 		return RepairNeededError{Ticket: decision.Ticket, Reason: decision.Reason}
 	case lifecycleActionStart, lifecycleActionResume:
-		return l.launch(ctx, decision, req.SendPrompt)
+		return l.launch(ctx, decision, req.SendPrompt, req.OperatorWakeID)
 	default:
 		return fmt.Errorf("unknown lifecycle action %q", decision.Action)
 	}
@@ -217,7 +218,7 @@ func (l ticketLifecycle) Decide(ctx context.Context, req lifecycleRequest) (life
 	return session.Decide(policyReq)
 }
 
-func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision, sendPrompt bool) error {
+func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision, sendPrompt bool, wakeID int64) error {
 	ticket := decision.Ticket
 	name := TicketWindowName(ticket)
 	var renderedPrompt string
@@ -297,7 +298,11 @@ func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision,
 	}
 	var claimID int64
 	if l.manager.Store != nil {
-		claimID, err = l.manager.Store.ClaimSession(ctx, ticket.ID, claim, decision.ReplaceActive)
+		if wakeID != 0 {
+			claimID, err = l.manager.Store.ClaimOperatorWakeSession(ctx, ticket.OperatorID, claim, wakeID)
+		} else {
+			claimID, err = l.manager.Store.ClaimSession(ctx, ticket.ID, claim, decision.ReplaceActive)
+		}
 		if err != nil {
 			return err
 		}

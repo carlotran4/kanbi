@@ -56,6 +56,14 @@ func (s *Service) ListOperators(ctx context.Context) ([]storage.Operator, error)
 				break
 			}
 		}
+		if ops[i].FreshEachWake && !ops[i].SchedulePaused {
+			for _, w := range wakes {
+				if w.State == "pending" && w.Error != "" {
+					ops[i].Attention = w.Error
+					break
+				}
+			}
+		}
 		if ops[i].LastError != "" {
 			ops[i].State = "failed"
 			ops[i].Attention = ops[i].LastError

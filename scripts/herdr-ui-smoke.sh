@@ -98,6 +98,79 @@ fi
 frame_has 'KANBI / AGENT-KANBAN'
 "$UI" resize 160 45
 frame_has 'KANBI / AGENT-KANBAN'
+# Use the board's own binary and isolated paths. No schedule or real harness
+# is needed to verify the editor and CLI agree on the durable setting.
+operator_cli() {
+  KANBI_CONFIG="$KANBI_UI_WORKDIR/config.yaml" KANBI_DB="$DB" \
+    KANBI_STATE_DIR="$KANBI_UI_WORKDIR/state" KANBI_DATA_DIR="$KANBI_UI_WORKDIR/data" \
+    "$KANBI_UI_WORKDIR/kanbi" operators "$@"
+}
+
+check_operator_json() {
+  operator_cli list | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+assert len(rows) == 1 and rows[0]["name"] == "Intake", rows
+value = rows[0]["fresh_each_wake"]
+assert value is (sys.argv[1] == "On"), rows
+print("Intake fresh_each_wake =", value)
+' "$1"
+}
+
+check_schedule_frame() {
+  local label="Fresh each wake · $1 · Ctrl+F toggle"
+  frame_has "$label"
+  "$UI" capture >"$WORK/schedule.txt"
+  python3 - "$WORK/schedule.txt" "$label" "$rows" <<'PY'
+import sys
+frame = open(sys.argv[1]).read()
+print(frame)
+lines = frame.splitlines()
+assert len(lines) <= int(sys.argv[3]), "schedule exceeds terminal height"
+for label in ("Schedule · Intake", "Timezone", sys.argv[2], "Your scheduled prompt",
+              "Tab fields · Ctrl+O preview · Ctrl+S done · Esc back"):
+    assert any(label in line for line in lines), f"missing or clipped: {label}"
+assert any("╰" in line and "╯" in line for line in lines), "missing editor bottom border"
+PY
+}
+
+operator_editor_smoke() {
+  local cols="$1" rows="$2" setting=Off target
+  "$UI" resize "$cols" "$rows"
+  check_operator_json Off
+  "$UI" key shift+o
+  frame_has 'OPERATORS  1'
+  for target in On Off reopen; do
+    "$UI" key e
+    frame_has 'Operator · Intake'
+    "$UI" key Tab Tab Tab
+    frame_has 'Enter edit'
+    "$UI" key Enter
+    check_schedule_frame "$setting"
+    if [[ "$target" == reopen ]]; then
+      "$UI" key Escape Escape
+      break
+    fi
+    "$UI" key ctrl+f
+    check_schedule_frame "$target"
+    "$UI" key C-s
+    frame_has 'Operator · Intake' 'Ctrl+F toggle'
+    check_operator_json "$setting"
+    "$UI" key C-s
+    frame_has 'OPERATORS  1' 'Operator · Intake'
+    check_operator_json "$target"
+    setting="$target"
+  done
+  frame_has 'OPERATORS  1' 'Operator · Intake'
+  "$UI" key shift+o
+  frame_has 'KANBI / AGENT-KANBAN' 'OPERATORS  1'
+  echo "Fresh each wake: PASS at ${cols}x${rows} (Off -> On -> Off, reopened and checked JSON)"
+}
+
+operator_cli create --name Intake --harness pi --cwd "$WORK" >/dev/null
+operator_editor_smoke 160 45
+operator_editor_smoke 80 24
+"$UI" resize 160 45
 # Close workspace before stopping the owned server to verify sibling cleanup.
 herdr_test workspace close "$SPACE"
 if herdr_test pane get "$PANE" >"$WORK/closed-pane.json" 2>&1; then

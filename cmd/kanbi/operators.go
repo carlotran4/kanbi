@@ -48,6 +48,7 @@ func runOperators(ctx context.Context, cfg config.Config, args []string) error {
 			cwd := f.String("cwd", o.CWD, "working directory")
 			cron := f.String("schedule", o.Cron, "five-field cron or 15m/hourly/daily")
 			zone := f.String("timezone", o.Timezone, "IANA timezone")
+			f.BoolVar(&o.FreshEachWake, "fresh-each-wake", o.FreshEachWake, "start a fresh conversation for each scheduled wake")
 			prompt := f.String("prompt", o.ScheduledPrompt, "scheduled-turn prompt")
 			instructions := f.String("instructions", "", "standing instructions")
 			file := f.String("instructions-file", "", "read standing instructions from file")

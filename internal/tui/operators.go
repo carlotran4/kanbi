@@ -28,6 +28,7 @@ type operatorUI struct {
 	menu                 bool
 	index                int
 	field                int
+	freshEachWake        bool
 	scheduleEditing      bool
 	wakePreview          bool
 	wakePreviewScroll    int
@@ -111,6 +112,7 @@ func (m *Model) editOperator(o storage.Operator) tea.Cmd {
 	ta.CharLimit = 0
 	u.instructions = ta
 	u.instructionsOriginal = text
+	u.freshEachWake = o.FreshEachWake
 	u.scheduledPrompt = newBodyTextarea(o.ScheduledPrompt, m.width)
 	u.scheduledPrompt.Placeholder = "What should the scheduled check do?"
 	u.scheduledPrompt.CharLimit = 0
@@ -329,6 +331,10 @@ func (m Model) updateOperatorEditor(key tea.KeyMsg, a operatorActions) (Model, t
 		m.clampOperatorWakePreview()
 		return m, nil
 	}
+	if key.String() == "ctrl+f" && u.scheduleEditing {
+		u.freshEachWake = !u.freshEachWake
+		return m, nil
+	}
 	if key.String() == "ctrl+o" && u.scheduleEditing {
 		u.wakePreview = true
 		u.wakePreviewScroll = 0
@@ -410,6 +416,7 @@ func (m Model) updateOperatorEditor(key tea.KeyMsg, a operatorActions) (Model, t
 		}
 		o := u.selected
 		o.Name, o.Harness, o.CWD = u.inputs[0].Value(), u.inputs[1].Value(), u.inputs[2].Value()
+		o.FreshEachWake = u.freshEachWake
 		o.Cron, o.Timezone, o.ScheduledPrompt = u.inputs[3].Value(), u.inputs[4].Value(), u.scheduledPrompt.Value()
 		if _, err := a.SaveOperator(m.ctx, o, u.instructions.Value()); err != nil {
 			u.error = err.Error()
@@ -537,7 +544,7 @@ func (m Model) operatorWakePreviewView() string {
 func (m Model) operatorEditorDirty() bool {
 	u := m.operators
 	o := u.selected
-	return o.ID == 0 || u.inputs[0].Value() != o.Name || u.inputs[1].Value() != o.Harness || u.inputs[2].Value() != o.CWD || u.inputs[3].Value() != o.Cron || u.inputs[4].Value() != o.Timezone || u.scheduledPrompt.Value() != o.ScheduledPrompt || u.instructions.Value() != u.instructionsOriginal
+	return o.ID == 0 || u.freshEachWake != o.FreshEachWake || u.inputs[0].Value() != o.Name || u.inputs[1].Value() != o.Harness || u.inputs[2].Value() != o.CWD || u.inputs[3].Value() != o.Cron || u.inputs[4].Value() != o.Timezone || u.scheduledPrompt.Value() != o.ScheduledPrompt || u.instructions.Value() != u.instructionsOriginal
 }
 
 func (m Model) operatorEditorView() string {
@@ -568,7 +575,11 @@ func (m Model) operatorEditorView() string {
 			lines = append(lines, modalLabeledInput(prefix+label+": ", u.inputs[field], u.field == field, width))
 		}
 		before, after := m.operatorWakeInline(width)
-		lines = append(lines, "", muted.Render("Kanbi adds (read-only)"))
+		setting := "Off"
+		if u.freshEachWake {
+			setting = "On"
+		}
+		lines = append(lines, accent.Render("Fresh each wake · "+setting+" · Ctrl+F toggle"), muted.Render("Kanbi adds (read-only)"))
 		for _, line := range before {
 			lines = append(lines, muted.Render(line))
 		}

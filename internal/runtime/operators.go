@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlotran4/kanbi/internal/kanban"
 	"github.com/carlotran4/kanbi/internal/storage"
 	"github.com/robfig/cron/v3"
 )
@@ -119,6 +120,9 @@ func (m *Manager) PauseOperator(ctx context.Context, id int64, paused bool) erro
 	return m.Store.PauseOperator(ctx, id, paused, next)
 }
 func (m *Manager) OpenOperator(ctx context.Context, id int64, fresh bool) error {
+	return m.openOperator(ctx, id, fresh, 0)
+}
+func (m *Manager) openOperator(ctx context.Context, id int64, fresh bool, wakeID int64) error {
 	t, e := m.Store.OperatorTicket(ctx, id)
 	if e != nil {
 		return e
@@ -131,7 +135,7 @@ func (m *Manager) OpenOperator(ctx context.Context, id int64, fresh bool) error 
 	t.Body = fmt.Sprintf("You are the workspace-wide Operator %q. Your authoritative standing instructions live at %s. Read that file before acting and again on every wake. Kanbi will deliver wake reasons and pending work through messages inbox. Normal harness tools and permissions apply. Do not start a responsibility turn until a wake arrives.", t.Title, m.OperatorInstructionsPath(id))
 	var result error
 	if fresh {
-		result = m.lifecycle().launchFreshOperator(ctx, t)
+		result = m.lifecycle().launchFreshOperator(ctx, t, wakeID)
 	} else {
 		result = m.OpenTicket(ctx, t, !t.SessionID.Valid)
 	}
@@ -142,8 +146,8 @@ func (m *Manager) OpenOperator(ctx context.Context, id int64, fresh bool) error 
 }
 
 // Use the existing policy, ref capture, launch failure handling and runtime lock.
-func (l ticketLifecycle) launchFreshOperator(ctx context.Context, t storage.Ticket) error {
-	return l.Execute(ctx, lifecycleRequest{Ticket: t, StartFresh: true, SendPrompt: true})
+func (l ticketLifecycle) launchFreshOperator(ctx context.Context, t storage.Ticket, wakeID int64) error {
+	return l.Execute(ctx, lifecycleRequest{Ticket: t, OperatorWakeID: wakeID, StartFresh: true, SendPrompt: true})
 }
 func (m *Manager) RunOperator(ctx context.Context, id int64, prompt string) error {
 	_, e := m.Store.QueueOperatorWake(ctx, id, "run now", prompt, time.Now())
@@ -234,8 +238,21 @@ func (m *Manager) RefreshOperators(ctx context.Context) error {
 			return e
 		}
 		due := false
+		var scheduled storage.OperatorWakeup
+		queued := false
 		for _, w := range wakes {
+			if w.State == "queued" && w.Reason != "run now" {
+				queued = true
+			}
 			if w.State == "pending" && !w.DueAt.After(now) && (!o.SchedulePaused || w.Reason == "run now") {
+				if o.FreshEachWake && w.Reason != "run now" {
+					// Serialize scheduled wakes until the previous notification has a receipt.
+					// Prefer a launch awaiting mailbox insertion after a restart.
+					if scheduled.ID == 0 || (t.SessionActive && w.SessionID == t.SessionID.Int64) {
+						scheduled = w
+					}
+					continue
+				}
 				due = true
 			}
 		}
@@ -248,7 +265,43 @@ func (m *Manager) RefreshOperators(ctx context.Context) error {
 				due = true
 			}
 		}
-		if !due || o.LastError != "" {
+		if o.LastError != "" {
+			continue
+		}
+		if scheduled.ID != 0 && !queued {
+			reason := ""
+			if t.SessionActive && scheduled.SessionID != t.SessionID.Int64 {
+				reason = m.operatorResetDeferral(ctx, t)
+				if reason == "" {
+					if e = m.CloseSession(ctx, t); e != nil {
+						if err := m.Store.SetOperatorError(ctx, o.ID, e.Error()); err != nil {
+							return err
+						}
+						continue
+					}
+					t.SessionActive = false
+				}
+			}
+			if reason != "" {
+				if e = m.Store.DeferOperatorWake(ctx, scheduled.ID, reason); e != nil {
+					return e
+				}
+			} else {
+				if !t.SessionActive {
+					if e = m.openOperator(ctx, o.ID, true, scheduled.ID); e != nil {
+						if err := m.Store.SetOperatorError(ctx, o.ID, e.Error()); err != nil {
+							return err
+						}
+						continue
+					}
+					t.SessionActive = true
+				}
+				if e = m.Store.EnqueueOperatorWakeMessage(ctx, scheduled); e != nil {
+					return e
+				}
+			}
+		}
+		if !due {
 			continue
 		}
 		if !t.SessionActive {
@@ -258,7 +311,7 @@ func (m *Manager) RefreshOperators(ctx context.Context) error {
 			}
 		}
 		for _, w := range wakes {
-			if w.State != "pending" || w.DueAt.After(now) || (o.SchedulePaused && w.Reason != "run now") {
+			if w.State != "pending" || w.DueAt.After(now) || ((o.SchedulePaused || o.FreshEachWake) && w.Reason != "run now") {
 				continue
 			}
 			if e = m.Store.EnqueueOperatorWakeMessage(ctx, w); e != nil {
@@ -267,6 +320,41 @@ func (m *Manager) RefreshOperators(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Called under the runtime lock. Persisted status alone cannot prove a
+// conversation is safe to close. Herdr maps both done and blocked to
+// waiting_for_user, so require positive native evidence as for delivery.
+func (m *Manager) operatorResetDeferral(ctx context.Context, t storage.Ticket) string {
+	const unknown = "Wake deferred: unverified state"
+	ses, ok, err := m.Store.ActiveSession(ctx, t.ID)
+	if err != nil || !ok || ses.ID != t.SessionID.Int64 || ses.Status == kanban.StateClosing {
+		return unknown
+	}
+	ref := ContainerRefFromSession(ses)
+	a, err := m.multiplexerAdapter(ref.Kind)
+	if err != nil {
+		return unknown
+	}
+	if valid, err := a.Validate(ctx, ref); err != nil || !valid {
+		return unknown
+	}
+	d, err := a.Detect(ctx, ref)
+	if err != nil {
+		return unknown
+	}
+	switch {
+	case d.State == kanban.StateRunning:
+		return "Busy: wake deferred"
+	case d.State == kanban.StateNeedsPermission:
+		return "Permission needed: wake deferred"
+	case d.NativeState == "blocked":
+		return "Input needed: wake deferred"
+	case d.NativeState == "done" && d.State == kanban.StateWaitingForUser,
+		d.NativeState == "idle" && d.InteractiveReady && d.State == kanban.StateIdleUnknown:
+		return ""
+	}
+	return unknown
 }
 
 func (m *Manager) OperatorMessageNotice(id int64, message storage.SessionMessage) string {
