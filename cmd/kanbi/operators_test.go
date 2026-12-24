@@ -17,7 +17,7 @@ func TestOperatorsCLIConfigurationAndFollowups(t *testing.T) {
 	run, store := setupCLI(t)
 	cwd := t.TempDir()
 	raw := captureStdout(t, func() error {
-		return run("operators", "create", "--name", "Intake", "--harness", "pi", "--cwd", cwd, "--instructions", "first", "--schedule", "15m", "--timezone", "UTC")
+		return run("operators", "create", "--name", "Intake", "--harness", "pi", "--cwd", cwd, "--instructions", "first", "--schedule", "15m", "--timezone", "UTC", "--fresh-each-wake")
 	})
 	var o storage.Operator
 	if e := json.Unmarshal([]byte(raw), &o); e != nil {
@@ -29,6 +29,16 @@ func TestOperatorsCLIConfigurationAndFollowups(t *testing.T) {
 		t.Fatal(e)
 	}
 	captureStdout(t, func() error { return run("operators", "edit", id, "--name", "Intake revised") })
+	for _, enabled := range []bool{true, false} {
+		if !enabled {
+			captureStdout(t, func() error { return run("operators", "edit", id, "--fresh-each-wake=false") })
+		}
+		list := captureStdout(t, func() error { return run("operators", "list") })
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(list), &rows); err != nil || len(rows) != 1 || rows[0]["fresh_each_wake"] != enabled {
+			t.Fatal(list, err)
+		}
+	}
 	b, e := os.ReadFile(path)
 	if e != nil || string(b) != "direct edit" {
 		t.Fatal(string(b), e)

@@ -332,3 +332,17 @@ func TestCoreOperatorClaimPreservesHost(t *testing.T) {
 		t.Fatal(ses, ok, err)
 	}
 }
+
+func TestFreshEachWakeUpgrade(t *testing.T) {
+	s, ctx, o := operatorFixture(t)
+	if _, err := s.db.ExecContext(ctx, "alter table operators drop column fresh_each_wake; delete from schema_migrations where version=15"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Operator(ctx, o.ID)
+	if err != nil || got.Name != o.Name || got.FreshEachWake {
+		t.Fatal(got, err)
+	}
+}

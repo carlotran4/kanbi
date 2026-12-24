@@ -322,11 +322,15 @@ func TestOperatorWakePreviewPreservesOnlyEditablePrompt(t *testing.T) {
 			t.Fatal("preview back lost the schedule draft")
 		}
 	}
+	m, _ = mustUpdateKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlF})
+	if !strings.Contains(m.operatorEditorView(), "Fresh each wake · On") {
+		t.Fatal(m.operatorEditorView())
+	}
 	m.operators.scheduledPrompt.SetValue("Only this text is editable.")
 	m, _ = mustUpdate(t, m, "ctrl+s")
 	m, _ = mustUpdate(t, m, "ctrl+s")
 	ops, err := s.Operators(ctx)
-	if err != nil || len(ops) != 1 || ops[0].ScheduledPrompt != "Only this text is editable." {
+	if err != nil || len(ops) != 1 || !ops[0].FreshEachWake || ops[0].ScheduledPrompt != "Only this text is editable." {
 		t.Fatalf("wrapper leaked into saved prompt: %+v %v", ops, err)
 	}
 }

@@ -44,6 +44,7 @@ timezone, scheduled prompt and multiline instructions. The name sits in the titl
 border, with harness and directory above the main instructions editor. `Tab` /
 `Shift+Tab` move between fields; the harness is skipped after creation. Focus
 Schedule and press `Enter` for cron, timezone and the multiline scheduled prompt.
+Use `Ctrl+F` there to toggle **Fresh each wake**.
 `Ctrl+S` or `Esc` returns from scheduling to the draft; save the main editor with
 `Ctrl+S` to persist all changes, or `Esc` to discard the draft. Instructions and
 scheduled prompts share the ticket description editor, including word deletion
@@ -69,6 +70,8 @@ kanbi operators create --name Intake --harness pi --cwd /projects \
   --prompt 'Inspect incoming requests and reconcile existing work.'
 kanbi operators list
 kanbi operators edit 1 --instructions-file ./revised-intake.md
+kanbi operators edit 1 --fresh-each-wake
+kanbi operators edit 1 --fresh-each-wake=false
 kanbi operators run 1
 kanbi operators pause 1
 kanbi operators resume 1
@@ -96,6 +99,19 @@ kanbi operators wakeups create 1 --at 2026-12-01T15:30:00-06:00 \
 kanbi operators wakeups list 1
 kanbi operators wakeups cancel 7
 ```
+
+By default, scheduled wakes reuse the current conversation. Set
+`--fresh-each-wake` on `create` or `edit` to start a new conversation for each
+recurring check and one-time followup. The `list` JSON field is `fresh_each_wake`.
+Run now, peer messages and direct conversation never trigger a reset.
+
+Kanbi waits for verified completion or interactive readiness before closing an
+active attempt. While busy, awaiting input or permission, or unable to verify
+readiness, the card shows why the wake is pending. The new attempt gets the
+usual initialization prompt pointing to `instructions.md`. Previous attempts
+stay in history and pending mail follows the Operator. When multiple scheduled
+wakes are due, Kanbi waits for the prior notification receipt and checks
+readiness again before the next reset.
 
 Run now, recurrence, individual followups and agent messages use the existing
 session mailbox and native notification adapters. No second mailbox is installed.
@@ -138,7 +154,7 @@ addresses retain their existing per-attempt behavior.
 
 Activation starts an ordinary session or resumes only a captured native ref.
 Resume failure is visible and blocks automatic relaunch until manual retry or
-explicit fresh. Existing valid sessions are reused. Native Herdr `done` is
+explicit fresh. Existing valid sessions are reused unless a scheduled wake requests a fresh conversation. Native Herdr `done` is
 projected as `completed` for Operators; native `idle` with explicit editor
 readiness and no input-request reason is `ready`, including after resume.
 `blocked` remains awaiting user input or permission. Running, unknown/quiet and

@@ -232,3 +232,104 @@ func TestOperatorWakePreviewUsesDeliveryEnvelope(t *testing.T) {
 		t.Fatal(before)
 	}
 }
+
+func TestScheduledFreshOperator(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		enabled      bool
+	}{
+		{"default", "scheduled check", false}, {"manual", "run now", true}, {"recurring", "scheduled check", true}, {"once", "one-time follow-up", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := testHerdrManager(t)
+			ctx := t.Context()
+			m.Config.Paths.ConfigFile = filepath.Join(t.TempDir(), "config.yaml")
+			o, err := m.SaveOperator(ctx, storage.Operator{Name: "Intake", Harness: "pi", CWD: t.TempDir(), FreshEachWake: tc.enabled}, "instructions")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = m.OpenOperator(ctx, o.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			old, _, _ := m.Store.OperatorSession(ctx, o.ID)
+			if _, err = m.Store.QueueOperatorWake(ctx, o.ID, tc.reason, "inspect", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			rotate := tc.enabled && tc.reason != "run now"
+			if rotate {
+				for _, state := range []string{`{"state":"working"}`, `{"state":"blocked"}`, `{"state":"blocked","message":"permission"}`, `{"state":"idle"}`, `{"state":"unknown"}`} {
+					m.Config.Multiplexer.Herdr.Binary, _ = writeFakeHerdr(t, map[string]string{"agent get": state})
+					if err = m.RefreshOperators(ctx); err != nil {
+						t.Fatal(err)
+					}
+					current, _, _ := m.Store.OperatorSession(ctx, o.ID)
+					wakes, err := m.Store.OperatorWakeups(ctx, o.ID)
+					if err != nil || current.ID != old.ID || !current.IsActive || len(wakes) != 1 || wakes[0].State != "pending" || wakes[0].Error == "" {
+						t.Fatal(state, current, wakes, err)
+					}
+				}
+			}
+			m.Config.Multiplexer.Herdr.Binary, _ = writeFakeHerdr(t, map[string]string{"agent get": `{"state":"done"}`, "agent start": `{"result":{"agent":{"name":"agent"}}}`, "workspace list": "[]", "workspace create": `{"id":"workspace"}`})
+			results := make(chan error, 2)
+			for range 2 {
+				go func() { results <- m.RefreshOperators(ctx) }()
+			}
+			for range 2 {
+				if err = <-results; err != nil {
+					t.Fatal(err)
+				}
+			}
+			current, _, _ := m.Store.OperatorSession(ctx, o.ID)
+			wakes, err := m.Store.OperatorWakeups(ctx, o.ID)
+			if err != nil || !current.IsActive || (current.ID != old.ID) != rotate || len(wakes) != 1 || wakes[0].State != "queued" || wakes[0].Error != "" || rotate && wakes[0].SessionID != current.ID {
+				op, _ := m.Store.Operator(ctx, o.ID)
+				t.Fatal(current, wakes, err, op.LastError)
+			}
+			mail, err := m.Store.SessionInbox(ctx, -o.ID, false)
+			if err != nil || len(mail) != 1 {
+				t.Fatal(mail, err)
+			}
+			prior, ok, err := m.Store.SessionByID(ctx, old.ID)
+			if err != nil || !ok || prior.IsActive == rotate {
+				t.Fatal(prior, err)
+			}
+		})
+	}
+}
+
+// Simulate a crash after the launch committed but before mailbox insertion.
+func TestFreshWakeRecoversBoundAttempt(t *testing.T) {
+	m, _ := testHerdrManager(t)
+	ctx := t.Context()
+	o, err := m.Store.CreateOperator(ctx, storage.Operator{Name: "Intake", Harness: "pi", CWD: t.TempDir(), FreshEachWake: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wid, err := m.Store.QueueOperatorWake(ctx, o.ID, "one-time follow-up", "first", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.Store.QueueOperatorWake(ctx, o.ID, "one-time follow-up", "second", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := m.Store.ClaimOperatorWakeSession(ctx, o.ID, storage.Session{Harness: o.Harness}, wid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Store.CompleteSessionLaunch(ctx, sid, storage.Session{Multiplexer: "herdr", MuxContainerID: sqlString("agent")}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = m.RefreshOperators(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wakes, err := m.Store.OperatorWakeups(ctx, o.ID)
+	if err != nil || len(wakes) != 2 || wakes[0].SessionID != sid || wakes[0].State != "queued" || wakes[1].State != "pending" {
+		t.Fatal(wakes, err)
+	}
+	mail, err := m.Store.SessionInbox(ctx, -o.ID, false)
+	if err != nil || len(mail) != 1 || !strings.Contains(mail[0].Body, "first") {
+		t.Fatal(mail, err)
+	}
+}
