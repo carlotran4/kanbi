@@ -2074,3 +2074,59 @@ func TestBoardPickerCreateSetCWDAndDeleteBoard(t *testing.T) {
 		t.Fatal("board should be deleted")
 	}
 }
+
+type adoptionActions struct {
+	*openingStore
+	adoptions, sends int
+}
+
+func (a *adoptionActions) AdoptTicketBranch(_ context.Context, _ storage.Ticket, branch string) error {
+	if branch != "renamed" {
+		return errors.New("unexpected branch")
+	}
+	a.adoptions++
+	return nil
+}
+
+func (a *adoptionActions) SendPauseHandoff(ctx context.Context, ticket storage.Ticket, checkpoint *storage.PauseCheckpoint) error {
+	a.sends++
+	return a.openingStore.SendPauseHandoff(ctx, ticket, checkpoint)
+}
+
+func TestResumeAndSendHandoffThroughBranchAdoption(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		store, ctx := newTestStore(t)
+		actions := &adoptionActions{openingStore: &openingStore{Service: app.NewService(store, nil)}}
+		checkpoint := &storage.PauseCheckpoint{Why: "waiting", Completed: "storage", NextAction: "finish UI"}
+		ticket := storage.Ticket{ID: 1, DisplayID: "T-001", FocusPaused: true, LatestCheckpoint: checkpoint}
+		model := New(ctx, actions)
+		msg := resumeTicketMsg{ticket: ticket, displayID: ticket.DisplayID, sendHandoff: true, err: app.ResumeRuntimeError{Err: session.RepairNeededError{Reason: "branch mismatch", AdoptBranch: "renamed"}}}
+		next, _ := model.Update(msg)
+		model = next.(Model)
+		if retry {
+			actions.openErr = errors.New("reopen failed")
+			actions.handoffErr = errors.New("send failed")
+		}
+		model, _ = mustUpdate(t, model, "a")
+		if retry {
+			if !model.repairing || model.repairRuntimeReady || model.repairCheckpoint != checkpoint || actions.sends != 0 {
+				t.Fatal("lost pending handoff after reopen failed")
+			}
+			actions.openErr = nil
+			model, _ = mustUpdate(t, model, "r")
+			if !model.repairRuntimeReady || actions.sends != 1 || actions.handoffSent != nil {
+				t.Fatal("failed send did not retain delivery-only retry")
+			}
+			model, _ = mustUpdate(t, model, "r")
+			actions.handoffErr = nil
+			model, _ = mustUpdate(t, model, "s")
+		}
+		want := 1
+		if retry {
+			want++
+		}
+		if model.repairing || model.repairCheckpoint != nil || actions.adoptions != 1 || len(actions.opened) != 1 || actions.sends != want || actions.handoffSent != checkpoint {
+			t.Fatalf("retry=%v: adoptions=%d opens=%v sends=%d checkpoint=%v", retry, actions.adoptions, actions.opened, actions.sends, actions.handoffSent)
+		}
+	}
+}

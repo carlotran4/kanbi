@@ -414,11 +414,11 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			return listErr
 		}
 		for _, workspace := range workspaces {
-			if workspace.State == storage.WorkspaceStateIntegrated {
+			if workspace.State != storage.WorkspaceStateReady && workspace.State != storage.WorkspaceStateRepairNeeded && workspace.State != storage.WorkspaceStateResolving {
 				continue
 			}
-			if validateErr := service.Validate(ctx, workspace); validateErr != nil {
-				if markErr := m.Store.MarkWorkspaceState(ctx, workspace.ID, storage.WorkspaceStateRepairNeeded, validateErr.Error()); markErr != nil {
+			if validateErr := service.ValidateCurrent(ctx, workspace); validateErr != nil {
+				if markErr := m.Store.RecordWorkspaceMismatch(ctx, workspace, validateErr.Error()); markErr != nil {
 					return markErr
 				}
 			}
@@ -1039,4 +1039,24 @@ func (m *Manager) PastePromptNow(ctx context.Context, name, text string) error {
 		}
 	}
 	return multiplexer.ErrContainerNotFound
+}
+
+// AdoptTicketBranch shares the launch lock so a new session cannot race adoption.
+func (m *Manager) AdoptTicketBranch(ctx context.Context, t storage.Ticket, branch string) error {
+	ctx, unlock, err := m.lockRuntime(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err = m.runtimeReady(ctx); err != nil {
+		return err
+	}
+	w, ok, err := m.Store.CurrentWorkspace(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	if !ok || w.ID != t.WorkspaceID.Int64 || w.BranchName != t.WorkspaceBranch.String || w.BoardID != t.BoardID || w.State != storage.WorkspaceStateRepairNeeded {
+		return errors.New("workspace changed; reopen the ticket")
+	}
+	return m.workspaceService().AdoptBranch(ctx, w, branch)
 }

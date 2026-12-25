@@ -90,6 +90,19 @@ flowchart TD
 
 When a board has explicitly enabled Git worktrees, the first `Enter` resolves the repository containing the board cwd, requires a non-detached source branch, records that branch and HEAD SHA, and opens an editable branch-name modal. Cancel is non-mutating. Existing branches and dirty source checkouts require explicit confirmation; branches already checked out elsewhere are rejected. The linked worktree is rooted at a stable board-UUID/ticket-ID path, while repository-subdirectory boards launch in the equivalent subdirectory. Later resume and start-fresh attempts reuse the current workspace.
 
+If a ticket worktree changes branches, switching back to the recorded branch
+restores readiness on the next successful check or open. For an intentional
+switch or rename, close the ticket session, press Enter on the ticket and
+review the branch shown in the repair dialog. Press `a` to **Adopt current
+branch**, then Enter to reopen. If you chose resume and send handoff, adoption
+reopens the session and sends the saved checkpoint automatically. If reopening
+fails, retry with `r`. If only delivery fails, `s` retries the handoff without
+reopening the session. Escape cancels. Adoption updates the ticket’s
+workspace record only. It preserves files, local branches and session history.
+Kanbi rechecks the linked worktree, repository, launch directory, branch and
+ownership before saving. A detached HEAD, another ticket’s branch or a live
+session prevents adoption.
+
 ### Send Prompt Semantics
 
 For a never-started ticket, the default `Enter` action sends the prompt and opens the ticket:

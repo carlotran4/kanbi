@@ -160,3 +160,121 @@ herdr pane wait-output "$pane" --match "Verify worktree launch" --source recent 
 "$BIN" open T-001 --board "Worktree smoke"
 [[ "$(sqlite3 "$KANBI_DB" "select count(*) from sessions where launch_cwd='$worktree';")" == 1 ]]
 echo "smoke ok (Herdr containers, prompts, refs, focus, actual resume, preserved attempts, CLI worktrees)"
+
+# Keep the real board running against the same isolated server and fake
+# harnesses. Exercise branch repair through Enter, including stale consent.
+herdr pane close "$pane" >/dev/null
+cat >>"$KANBI_CONFIG" <<'YAML'
+focus:
+  enabled: true
+  limit: 6
+  workflow_keys: ["Open"]
+YAML
+read -r board board_tab < <(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["root_pane"]["pane_id"],r["tab"]["tab_id"])')
+printf -v launch 'tty > %q; exec env KANBI_INNER=1 KANBI_CONFIG=%q KANBI_DB=%q KANBI_STATE_DIR=%q KANBI_DATA_DIR=%q TERM=xterm-256color %q --board' "$TMP/board-tty" "$KANBI_CONFIG" "$KANBI_DB" "$KANBI_STATE_DIR" "$KANBI_DATA_DIR" "$BIN"
+herdr pane run "$board" "$launch" >/dev/null
+frame() {
+  local screen
+  for _ in {1..60}; do
+    screen="$(herdr pane read "$board" --source visible --format text)"
+    if [[ "$screen" == *"$1"* && "$screen" != *"${2:-NO_SUCH_LABEL}"* ]]; then
+      printf '%s\n' "$screen"
+      return
+    fi
+    sleep .15
+  done
+  printf 'Missing %s\n%s\n' "$1" "$screen" >&2
+  return 1
+}
+key() { herdr pane send-keys "$board" "$1" >/dev/null; }
+wait_db() {
+  local actual
+  for _ in {1..100}; do
+    actual="$(sqlite3 -cmd '.timeout 2000' "$KANBI_DB" "$1")"
+    [[ "$actual" == "$2" ]] && return 0
+    sleep .15
+  done
+  echo "Expected $2, got $actual for $1" >&2
+  return 1
+}
+frame 'Select board' >/dev/null
+key up
+key enter
+frame 'Worktree prompt' >/dev/null
+record="select branch_name||':'||state from ticket_workspaces where is_current=1"
+active="select count(*) from sessions where workspace_id is not null and is_active=1"
+branch=smoke-ticket
+for size in '160 45' '80 24'; do
+  read -r cols rows <<<"$size"
+  python3 scripts/herdr-fixture.py resize "$TMP/runtime" "$cols" "$rows"
+  for _ in {1..40}; do
+    [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]] && break
+    sleep .1
+  done
+  [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]]
+  wait_db "$active" 0
+  git -C "$worktree" switch -qc "trial-$cols"
+  key enter
+  frame "Adopt current branch: trial-$cols"
+  wait_db "$record" "$branch:repair_needed"
+  git -C "$worktree" switch -q "$branch"
+  key esc
+  frame 'Worktree prompt' 'Session repair needed' >/dev/null
+  wait_db "$record" "$branch:ready"
+  git -C "$worktree" branch -m "rename-$cols"
+  key enter
+  frame "Adopt current branch: rename-$cols"
+  git -C "$worktree" branch -m "final-$cols"
+  key a
+  frame 'checked-out branch changed'
+  wait_db "$record" "$branch:repair_needed"
+  key esc
+  frame 'Worktree prompt' 'Session repair needed' >/dev/null
+  key enter
+  branch="final-$cols"
+  repair_frame="$(frame "Adopt current branch: $branch")"
+  printf '%s\n' "$repair_frame"
+  [[ "$repair_frame" == *"Switch back and retry"* && "$repair_frame" == *"c  cancel"* ]]
+  key a
+  wait_db "$record" "$branch:ready"
+  frame 'Worktree prompt' 'Session repair needed' >/dev/null
+  key enter
+  # A launch claim is active before its Herdr pane identity is committed.
+  wait_db "$active and json_extract(mux_metadata,'$.pane_id') is not null" 1
+  pane="$(sqlite3 "$KANBI_DB" "select json_extract(mux_metadata,'$.pane_id') from sessions where workspace_id is not null and is_active=1")"
+  herdr pane wait-output "$pane" --match 'FAKE_CODEX_START' --source recent --timeout 10000 >/dev/null
+  wait_db "$active and harness_session_ref is not null" 1
+  herdr pane close "$pane" >/dev/null
+  herdr tab focus "$board_tab" >/dev/null
+  echo "Real worktree recovery PASS ${cols}x${rows}: switch back, stale adoption refused, adopted $branch, reopened"
+done
+wait_db 'select count(*) from sessions where workspace_id is not null' 3
+
+# Exercise resume-and-send after a rename. The application unpauses before
+# opening the session, so adoption must finish the original handoff itself.
+wait_db "$active" 0
+key p
+frame 'Pause T-001' >/dev/null
+herdr pane send-text "$board" waiting >/dev/null
+key tab
+herdr pane send-text "$board" prepared >/dev/null
+key tab
+herdr pane send-text "$board" checkpoint420 >/dev/null
+frame 'checkpoint420' >/dev/null
+key ctrl+s
+frame 'paused T-001' >/dev/null
+git -C "$worktree" branch -m handoff-branch
+key enter
+frame 'resume + send handoff'
+key s
+frame 'Adopt current branch: handoff-branch'
+key a
+wait_db "$record" 'handoff-branch:ready'
+wait_db "$active and json_extract(mux_metadata,'$.pane_id') is not null" 1
+pane="$(sqlite3 "$KANBI_DB" "select json_extract(mux_metadata,'$.pane_id') from sessions where workspace_id is not null and is_active=1")"
+herdr pane wait-output "$pane" --match 'CODEX_RECEIVED:checkpoint420' --source recent --timeout 10000 >/dev/null
+received="$(herdr pane read "$pane" --source recent --format text)"
+printf '%s\n' "$received"
+[[ "$(grep -c 'CODEX_RECEIVED:checkpoint420' <<<"$received")" == 1 ]]
+wait_db 'select count(*) from sessions where workspace_id is not null' 4
+echo 'Paused branch adoption PASS: reopened once and delivered the saved checkpoint once'

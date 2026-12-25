@@ -298,3 +298,76 @@ func TestOpenTicketRejectsInvalidStoredCopilotSessionRefBeforeResume(t *testing.
 		t.Fatalf("expected invalid copilot ref to be cleared, got %+v", updated.SessionRef)
 	}
 }
+
+func TestRecoverTicketBranch(t *testing.T) {
+	m, _ := testHerdrManager(t)
+	ctx := t.Context()
+	s := m.Store
+	view := defaultBoardView(t, ctx, s)
+	repo := t.TempDir()
+	git := func(dir string, args ...string) {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(repo, "init", "-b", "source")
+	git(repo, "-c", "user.email=test@example.org", "-c", "user.name=test", "commit", "--allow-empty", "-m", "base")
+	must(s.SetBoardWorkdir(ctx, view.Board.ID, repo))
+	must(s.SetBoardWorktreeMode(ctx, view.Board.ID, storage.WorktreeModeGit))
+	ticket := createTicket(t, ctx, s, view.Columns[0].ID, "Repair", "", "pi")
+	must(m.PrepareTicketWorkspace(ctx, ticket, "feature-a", false))
+	ticket, err := s.TicketByID(ctx, ticket.ID)
+	must(err)
+	path := ticket.WorkspaceLaunchCWD.String
+	check := func(state, branch string) {
+		t.Helper()
+		w, ok, err := s.CurrentWorkspace(ctx, ticket.ID)
+		if err != nil || !ok || w.State != state || w.BranchName != branch || w.LastError.Valid != (state == "repair_needed") {
+			t.Fatal(w, err)
+		}
+	}
+	git(path, "switch", "-c", "feature-b")
+	must(m.RefreshRuntime(ctx))
+	check("repair_needed", "feature-a")
+	git(path, "switch", "feature-a")
+	must(m.RefreshRuntime(ctx))
+	check("ready", "feature-a")
+	git(path, "switch", "feature-b")
+	if err = m.OpenTicket(ctx, ticket, true); err == nil {
+		t.Fatal("unexpected open")
+	}
+	check("repair_needed", "feature-a")
+	git(path, "switch", "feature-a")
+	must(m.PrepareTicketWorkspace(ctx, ticket, "", false))
+	check("ready", "feature-a")
+	git(path, "switch", "feature-b")
+	if err = m.OpenTicket(ctx, ticket, true); err == nil {
+		t.Fatal("unexpected open")
+	}
+	git(path, "switch", "feature-a")
+	must(m.OpenTicket(ctx, ticket, true))
+	check("ready", "feature-a")
+	git(path, "branch", "-m", "renamed")
+	must(m.Reconcile(ctx))
+	if err = m.AdoptTicketBranch(ctx, ticket, "renamed"); err == nil {
+		t.Fatal("adopted live session")
+	}
+	must(m.CloseSession(ctx, ticket))
+	git(path, "switch", "--detach")
+	if err = m.AdoptTicketBranch(ctx, ticket, "renamed"); err == nil {
+		t.Fatal("adopted detached HEAD")
+	}
+	git(path, "switch", "renamed")
+	if err = m.AdoptTicketBranch(ctx, ticket, "different"); err == nil {
+		t.Fatal("adopted unseen branch")
+	}
+	must(m.AdoptTicketBranch(ctx, ticket, "renamed"))
+	check("ready", "renamed")
+	must(m.StartFreshTicket(ctx, ticket, true))
+}

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,6 +37,11 @@ func isRepairError(err error) bool {
 }
 
 func (m *Model) startRepair(ticket storage.Ticket, err error) {
+	m.repairBranch = ""
+	var repair session.RepairNeededError
+	if errors.As(err, &repair) {
+		m.repairBranch = repair.AdoptBranch
+	}
 	m.repairing = true
 	m.repairEditingRef = false
 	m.repairTicket = ticket
@@ -73,6 +79,7 @@ func (m *Model) finishRepairHandoff(ticket storage.Ticket) error {
 }
 
 func (m *Model) clearRepair() {
+	m.repairBranch = ""
 	m.repairing = false
 	m.repairSendHandoff = false
 	m.repairCheckpoint = nil
@@ -135,6 +142,33 @@ func (m Model) updateRepair(key tea.KeyMsg) Model {
 	case "e":
 		m.repairEditingRef = true
 		m.repairRef = NewInputBuffer("")
+	case "a":
+		if m.repairBranch == "" {
+			return m
+		}
+		a, ok := m.actions.(interface {
+			AdoptTicketBranch(context.Context, storage.Ticket, string) error
+		})
+		if !ok {
+			m.repairReason = "branch adoption unavailable"
+			return m
+		}
+		if err := a.AdoptTicketBranch(m.ctx, m.repairTicket, m.repairBranch); err != nil {
+			m.repairReason = err.Error()
+			m.status = m.repairReason
+			m.repairBranch = ""
+			return m
+		}
+		// Resume already consumed the pause. Complete its pending handoff
+		// through the normal repair path before discarding the checkpoint.
+		if m.repairSendHandoff {
+			m.repairTicket.WorkspaceBranch.String = m.repairBranch
+			m.repairBranch = ""
+			return m.retryRepair()
+		}
+		m.status = "Adopted " + m.repairBranch + " · Enter to reopen"
+		m.clearRepair()
+		m.reload()
 	case "f":
 		if err := m.actions.StartFreshTicket(m.ctx, m.repairTicket, true); err != nil {
 			m.status = err.Error()
@@ -149,19 +183,29 @@ func (m Model) updateRepair(key tea.KeyMsg) Model {
 		m.status = "started fresh " + m.repairTicket.DisplayID
 		m.reload()
 	case "r":
-		if err := m.actions.OpenTicket(m.ctx, m.repairTicket, false); err != nil {
-			m.status = err.Error()
-			return m
-		}
-		m.repairRuntimeReady = true
-		if err := m.finishRepairHandoff(m.repairTicket); err != nil {
-			m.status = "session opened; handoff not sent: " + err.Error() + " · press s to retry"
-			return m
-		}
-		m.clearRepair()
-		m.status = "retried " + m.repairTicket.DisplayID
-		m.reload()
+		return m.retryRepair()
 	}
+	return m
+}
+
+func (m Model) retryRepair() Model {
+	if err := m.actions.OpenTicket(m.ctx, m.repairTicket, false); err != nil {
+		m.repairReason = err.Error()
+		var repair session.RepairNeededError
+		if errors.As(err, &repair) {
+			m.repairBranch = repair.AdoptBranch
+		}
+		m.status = err.Error()
+		return m
+	}
+	m.repairRuntimeReady = true
+	if err := m.finishRepairHandoff(m.repairTicket); err != nil {
+		m.status = "session opened; handoff not sent: " + err.Error() + " · press s to retry"
+		return m
+	}
+	m.clearRepair()
+	m.status = "retried " + m.repairTicket.DisplayID
+	m.reload()
 	return m
 }
 
@@ -208,10 +252,17 @@ func (m Model) repairView() string {
 		}
 	}
 	lines = append(lines, "")
-	lines = append(lines, wrapText("Next: retry after checking the runtime, edit a verified session ref, or start fresh.", contentWidth, 2)...)
+	next := "Next: retry after checking the runtime, edit a verified session ref, or start fresh."
+	if m.repairBranch != "" {
+		next = "Switch back and retry, or adopt the checked-out branch. Adoption keeps your files and session history."
+	}
+	lines = append(lines, wrapText(next, contentWidth, 2)...)
 	lines = append(lines, "")
 	lines = append(lines, "r  retry")
 	lines = append(lines, "e  edit session ref")
+	if m.repairBranch != "" {
+		lines = append(lines, repairWrapped("a  Adopt current branch: "+m.repairBranch, contentWidth, 3)...)
+	}
 	lines = append(lines, "f  start fresh")
 	lines = append(lines, "c  cancel")
 	if m.repairSendHandoff {

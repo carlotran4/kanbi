@@ -125,6 +125,7 @@ type Model struct {
 	repairRef               InputBuffer
 	repairTicket            storage.Ticket
 	repairReason            string
+	repairBranch            string
 	repairSendHandoff       bool
 	repairCheckpoint        *storage.PauseCheckpoint
 	repairRuntimeReady      bool
