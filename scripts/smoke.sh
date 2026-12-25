@@ -231,9 +231,11 @@ for size in '160 45' '80 24'; do
   wait_db "$record" "$branch:ready"
   frame 'Worktree prompt' 'Session repair needed' >/dev/null
   key enter
-  wait_db "$active" 1
+  # A launch claim is active before its Herdr pane identity is committed.
+  wait_db "$active and json_extract(mux_metadata,'$.pane_id') is not null" 1
   pane="$(sqlite3 "$KANBI_DB" "select json_extract(mux_metadata,'$.pane_id') from sessions where workspace_id is not null and is_active=1")"
   herdr pane wait-output "$pane" --match 'FAKE_CODEX_START' --source recent --timeout 10000 >/dev/null
+  wait_db "$active and harness_session_ref is not null" 1
   herdr pane close "$pane" >/dev/null
   herdr pane focus "$board" >/dev/null
   echo "Real worktree recovery PASS ${cols}x${rows}: switch back, stale adoption refused, adopted $branch, reopened"
