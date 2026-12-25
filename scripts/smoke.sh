@@ -226,7 +226,9 @@ for size in '160 45' '80 24'; do
   frame 'Worktree prompt' 'Session repair needed' >/dev/null
   key enter
   branch="final-$cols"
-  frame "Adopt current branch: $branch"
+  repair_frame="$(frame "Adopt current branch: $branch")"
+  printf '%s\n' "$repair_frame"
+  [[ "$repair_frame" == *"Switch back and retry"* && "$repair_frame" == *"c  cancel"* ]]
   key a
   wait_db "$record" "$branch:ready"
   frame 'Worktree prompt' 'Session repair needed' >/dev/null

@@ -235,7 +235,11 @@ func (m Model) repairView() string {
 		}
 	}
 	lines = append(lines, "")
-	lines = append(lines, wrapText("Next: retry after checking the runtime, edit a verified session ref, or start fresh.", contentWidth, 2)...)
+	next := "Next: retry after checking the runtime, edit a verified session ref, or start fresh."
+	if m.repairBranch != "" {
+		next = "Switch back and retry, or adopt the checked-out branch. Adoption keeps your files and session history."
+	}
+	lines = append(lines, wrapText(next, contentWidth, 2)...)
 	lines = append(lines, "")
 	lines = append(lines, "r  retry")
 	lines = append(lines, "e  edit session ref")
