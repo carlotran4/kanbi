@@ -164,7 +164,7 @@ echo "smoke ok (Herdr containers, prompts, refs, focus, actual resume, preserved
 # Keep the real board running against the same isolated server and fake
 # harnesses. Exercise branch repair through Enter, including stale consent.
 herdr pane close "$pane" >/dev/null
-board="$(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["root_pane"]["pane_id"])')"
+read -r board board_tab < <(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["root_pane"]["pane_id"],r["tab"]["tab_id"])')
 printf -v launch 'tty > %q; exec env KANBI_INNER=1 KANBI_CONFIG=%q KANBI_DB=%q KANBI_STATE_DIR=%q KANBI_DATA_DIR=%q TERM=xterm-256color %q --board' "$TMP/board-tty" "$KANBI_CONFIG" "$KANBI_DB" "$KANBI_STATE_DIR" "$KANBI_DATA_DIR" "$BIN"
 herdr pane run "$board" "$launch" >/dev/null
 frame() {
@@ -237,7 +237,7 @@ for size in '160 45' '80 24'; do
   herdr pane wait-output "$pane" --match 'FAKE_CODEX_START' --source recent --timeout 10000 >/dev/null
   wait_db "$active and harness_session_ref is not null" 1
   herdr pane close "$pane" >/dev/null
-  herdr pane focus "$board" >/dev/null
+  herdr tab focus "$board_tab" >/dev/null
   echo "Real worktree recovery PASS ${cols}x${rows}: switch back, stale adoption refused, adopted $branch, reopened"
 done
 wait_db 'select count(*) from sessions where workspace_id is not null' 3

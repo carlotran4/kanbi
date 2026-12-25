@@ -528,8 +528,14 @@ func (s *Service) verifyLinked(ctx context.Context, w storage.Workspace) error {
 	if !samePath(source.CommonDir, w.CommonDir) || !samePath(source.RepositoryRoot, w.RepositoryRoot) || source.LaunchSubdir != w.LaunchSubdir {
 		return errors.New("board repository or launch directory changed")
 	}
+	// Allow aliases above the state directory (e.g. /tmp on macOS), but
+	// never follow a replacement symlink at the ticket or launch directory.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
 	real, err := filepath.EvalSymlinks(w.LaunchCWD)
-	if err != nil || filepath.Clean(real) != filepath.Clean(w.LaunchCWD) {
+	if err != nil || real != filepath.Join(parent, filepath.Base(path), w.LaunchSubdir) {
 		return errors.New("workspace launch path redirected")
 	}
 	linked, ok, err := s.Git.branchWorktree(ctx, w.RepositoryRoot, w.BranchName)
@@ -554,6 +560,15 @@ func (s *Service) AdoptionCandidate(ctx context.Context, w storage.Workspace) (s
 	}
 	if err = s.Git.ValidateBranch(ctx, branch); err != nil {
 		return "", err
+	}
+	current, err := s.Store.ListCurrentWorkspaces(ctx, 0)
+	if err != nil {
+		return "", err
+	}
+	for _, other := range current {
+		if other.ID != w.ID && other.BranchName == branch && samePath(other.CommonDir, w.CommonDir) {
+			return "", errors.New("branch already belongs to another ticket")
+		}
 	}
 	w.BranchName = branch
 	if err = s.Validate(ctx, w); err != nil {

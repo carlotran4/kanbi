@@ -143,7 +143,9 @@ func (l ticketLifecycle) Execute(ctx context.Context, req lifecycleRequest) erro
 					return err
 				}
 			} else if err := service.ValidateCurrent(ctx, workspace); err != nil {
-				_ = l.manager.Store.RecordWorkspaceMismatch(ctx, workspace, err.Error())
+				if markErr := l.manager.Store.RecordWorkspaceMismatch(ctx, workspace, err.Error()); markErr != nil {
+					return markErr
+				}
 				reason := "validate ticket workspace: " + err.Error()
 				if !req.Ticket.SessionActive && (workspace.State == storage.WorkspaceStateReady || workspace.State == storage.WorkspaceStateRepairNeeded) {
 					if branch, e := service.AdoptionCandidate(ctx, workspace); e == nil {
