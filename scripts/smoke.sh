@@ -194,7 +194,7 @@ wait_db() {
 frame 'Select board' >/dev/null
 key up
 key enter
-frame 'KANBI / WORKTREE SMOKE' >/dev/null
+frame 'Worktree prompt' >/dev/null
 record="select branch_name||':'||state from ticket_workspaces where is_current=1"
 active="select count(*) from sessions where workspace_id is not null and is_active=1"
 branch=smoke-ticket
@@ -213,7 +213,7 @@ for size in '160 45' '80 24'; do
   wait_db "$record" "$branch:repair_needed"
   git -C "$worktree" switch -q "$branch"
   key esc
-  frame 'KANBI / WORKTREE SMOKE' 'Session repair needed' >/dev/null
+  frame 'Worktree prompt' 'Session repair needed' >/dev/null
   wait_db "$record" "$branch:ready"
   git -C "$worktree" branch -m "rename-$cols"
   key enter
@@ -223,13 +223,13 @@ for size in '160 45' '80 24'; do
   frame 'checked-out branch changed'
   wait_db "$record" "$branch:repair_needed"
   key esc
-  frame 'KANBI / WORKTREE SMOKE' 'Session repair needed' >/dev/null
+  frame 'Worktree prompt' 'Session repair needed' >/dev/null
   key enter
   branch="final-$cols"
   frame "Adopt current branch: $branch"
   key a
   wait_db "$record" "$branch:ready"
-  frame 'KANBI / WORKTREE SMOKE' 'Session repair needed' >/dev/null
+  frame 'Worktree prompt' 'Session repair needed' >/dev/null
   key enter
   wait_db "$active" 1
   pane="$(sqlite3 "$KANBI_DB" "select json_extract(mux_metadata,'$.pane_id') from sessions where workspace_id is not null and is_active=1")"
