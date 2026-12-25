@@ -180,3 +180,54 @@ func TestPreflightRequiresExplicitExistingBranchAndRejectsCheckedOutBranch(t *te
 		t.Fatal("existing branch attached without explicit choice")
 	}
 }
+
+func TestAdoptionRequiresExclusiveCurrentWorktree(t *testing.T) {
+	ctx := t.Context()
+	repo := testRepo(t)
+	store, board, ticket := testStore(t)
+	if err := store.SetBoardWorkdir(ctx, board.ID, filepath.Join(repo, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{Store: store, StateDir: t.TempDir()}
+	provision := func(id int64, name string) storage.Workspace {
+		w, err := svc.Provision(ctx, ProvisionOptions{BoardID: board.ID, BoardUUID: board.UUID, BoardCWD: filepath.Join(repo, "pkg"), TicketID: id, Branch: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	w := provision(ticket.ID, "first")
+	other, err := store.CreateTicket(ctx, ticket.ColumnID, "second", "", "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := provision(other.ID, "taken")
+	gitCmd(t, second.WorktreePath, "switch", "-c", "elsewhere")
+	gitCmd(t, w.WorktreePath, "switch", "taken")
+	if err = store.RecordWorkspaceMismatch(ctx, w, "branch mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	w.State = storage.WorkspaceStateRepairNeeded
+	if err = svc.AdoptBranch(ctx, w, "taken"); err == nil {
+		t.Fatal("stole another ticket's branch")
+	}
+	gitCmd(t, w.WorktreePath, "switch", "-c", "followup")
+	for _, change := range []func(*storage.Workspace){
+		func(v *storage.Workspace) { v.CommonDir = testRepo(t) },
+		func(v *storage.Workspace) { v.WorktreePath = second.WorktreePath },
+		func(v *storage.Workspace) { v.LaunchCWD = repo },
+		func(v *storage.Workspace) { v.OwnsWorktree = false },
+	} {
+		bad := w
+		change(&bad)
+		if _, err = svc.AdoptionCandidate(ctx, bad); err == nil {
+			t.Fatal("unsafe candidate", bad)
+		}
+	}
+	if err = store.ClearCurrentWorkspace(ctx, ticket.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.AdoptBranch(ctx, w, "followup"); err == nil {
+		t.Fatal("adopted superseded workspace")
+	}
+}

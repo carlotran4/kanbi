@@ -137,9 +137,14 @@ func (s *Service) Provision(ctx context.Context, opts ProvisionOptions) (storage
 		if current.State == storage.WorkspaceStateIntegrated {
 			return s.Rehydrate(ctx, current)
 		}
-		if err := s.Validate(ctx, current); err != nil {
-			_ = s.Store.MarkWorkspaceState(ctx, current.ID, storage.WorkspaceStateRepairNeeded, err.Error())
+		if err := s.ValidateCurrent(ctx, current); err != nil {
+			_ = s.Store.RecordWorkspaceMismatch(ctx, current, err.Error())
 			return storage.Workspace{}, err
+		}
+		if current.State == storage.WorkspaceStateRepairNeeded {
+			current.State = storage.WorkspaceStateReady
+			current.LastError = sql.NullString{}
+			current.LastStatusJSON = sql.NullString{}
 		}
 		return current, nil
 	}
@@ -318,7 +323,12 @@ func (s *Service) Rehydrate(ctx context.Context, w storage.Workspace) (storage.W
 
 // Observe validates and persists the latest Git status projection.
 func (s *Service) Observe(ctx context.Context, w storage.Workspace) (Observation, error) {
-	if err := s.Validate(ctx, w); err != nil {
+	if err := s.ValidateCurrent(ctx, w); err != nil {
+		if s.Store != nil && ctx.Err() == nil {
+			if e := s.Store.RecordWorkspaceMismatch(ctx, w, err.Error()); e != nil {
+				return Observation{}, e
+			}
+		}
 		return Observation{}, err
 	}
 	obs, err := s.Git.Observe(ctx, w.WorktreePath, w.SourceBranch)
@@ -482,4 +492,88 @@ func (s *Service) withRepoLock(ctx context.Context, commonDir string, fn func() 
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+}
+
+// ValidateCurrent heals a previously failed check only after Git confirms
+// the recorded identity, including the branch and linked worktree registration.
+func (s *Service) ValidateCurrent(ctx context.Context, w storage.Workspace) error {
+	if err := s.Validate(ctx, w); err != nil {
+		return err
+	}
+	if w.State != storage.WorkspaceStateRepairNeeded {
+		return nil
+	}
+	if err := s.verifyLinked(ctx, w); err != nil {
+		return err
+	}
+	return s.Store.RepairWorkspace(ctx, w, w.BranchName)
+}
+
+func (s *Service) verifyLinked(ctx context.Context, w storage.Workspace) error {
+	if !w.IsCurrent || !w.OwnsWorktree || w.RetiredAt.Valid || samePath(w.RepositoryRoot, w.WorktreePath) {
+		return errors.New("not an owned linked worktree")
+	}
+	ticket, err := s.Store.TicketByID(ctx, w.TicketID)
+	if err != nil {
+		return err
+	}
+	path, err := s.StablePath(ticket.BoardUUID, ticket.ID)
+	if err != nil || ticket.BoardID != w.BoardID || !samePath(path, w.WorktreePath) {
+		return errors.New("ticket worktree path changed")
+	}
+	source, err := s.Git.InspectSource(ctx, ticket.BoardWorkdir)
+	if err != nil {
+		return err
+	}
+	if !samePath(source.CommonDir, w.CommonDir) || !samePath(source.RepositoryRoot, w.RepositoryRoot) || source.LaunchSubdir != w.LaunchSubdir {
+		return errors.New("board repository or launch directory changed")
+	}
+	real, err := filepath.EvalSymlinks(w.LaunchCWD)
+	if err != nil || filepath.Clean(real) != filepath.Clean(w.LaunchCWD) {
+		return errors.New("workspace launch path redirected")
+	}
+	linked, ok, err := s.Git.branchWorktree(ctx, w.RepositoryRoot, w.BranchName)
+	if err != nil {
+		return err
+	}
+	if !ok || !samePath(linked, w.WorktreePath) {
+		return errors.New("branch is not registered at the ticket worktree")
+	}
+	return nil
+}
+
+// AdoptionCandidate performs the same validation as open except for the
+// expected branch. Never infer consent from a rename or a missing old ref.
+func (s *Service) AdoptionCandidate(ctx context.Context, w storage.Workspace) (string, error) {
+	branch, err := s.Git.CurrentBranch(ctx, w.WorktreePath)
+	if err != nil {
+		return "", err
+	}
+	if branch == w.BranchName || branch == w.SourceBranch {
+		return "", errors.New("no eligible replacement branch")
+	}
+	if err = s.Git.ValidateBranch(ctx, branch); err != nil {
+		return "", err
+	}
+	w.BranchName = branch
+	if err = s.Validate(ctx, w); err != nil {
+		return "", err
+	}
+	if err = s.verifyLinked(ctx, w); err != nil {
+		return "", err
+	}
+	return branch, nil
+}
+
+func (s *Service) AdoptBranch(ctx context.Context, w storage.Workspace, expected string) error {
+	return s.withRepoLock(ctx, w.CommonDir, func() error {
+		branch, err := s.AdoptionCandidate(ctx, w)
+		if err != nil {
+			return err
+		}
+		if branch != expected {
+			return errors.New("checked-out branch changed; reopen repair")
+		}
+		return s.Store.RepairWorkspace(ctx, w, branch)
+	})
 }

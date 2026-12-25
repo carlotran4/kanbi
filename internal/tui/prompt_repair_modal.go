@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,6 +37,11 @@ func isRepairError(err error) bool {
 }
 
 func (m *Model) startRepair(ticket storage.Ticket, err error) {
+	m.repairBranch = ""
+	var repair session.RepairNeededError
+	if errors.As(err, &repair) {
+		m.repairBranch = repair.AdoptBranch
+	}
 	m.repairing = true
 	m.repairEditingRef = false
 	m.repairTicket = ticket
@@ -73,6 +79,7 @@ func (m *Model) finishRepairHandoff(ticket storage.Ticket) error {
 }
 
 func (m *Model) clearRepair() {
+	m.repairBranch = ""
 	m.repairing = false
 	m.repairSendHandoff = false
 	m.repairCheckpoint = nil
@@ -135,6 +142,26 @@ func (m Model) updateRepair(key tea.KeyMsg) Model {
 	case "e":
 		m.repairEditingRef = true
 		m.repairRef = NewInputBuffer("")
+	case "a":
+		if m.repairBranch == "" {
+			return m
+		}
+		a, ok := m.actions.(interface {
+			AdoptTicketBranch(context.Context, storage.Ticket, string) error
+		})
+		if !ok {
+			m.repairReason = "branch adoption unavailable"
+			return m
+		}
+		if err := a.AdoptTicketBranch(m.ctx, m.repairTicket, m.repairBranch); err != nil {
+			m.repairReason = err.Error()
+			m.status = m.repairReason
+			m.repairBranch = ""
+			return m
+		}
+		m.status = "Adopted " + m.repairBranch + " · Enter to reopen"
+		m.clearRepair()
+		m.reload()
 	case "f":
 		if err := m.actions.StartFreshTicket(m.ctx, m.repairTicket, true); err != nil {
 			m.status = err.Error()
@@ -212,6 +239,9 @@ func (m Model) repairView() string {
 	lines = append(lines, "")
 	lines = append(lines, "r  retry")
 	lines = append(lines, "e  edit session ref")
+	if m.repairBranch != "" {
+		lines = append(lines, repairWrapped("a  Adopt current branch: "+m.repairBranch, contentWidth, 3)...)
+	}
 	lines = append(lines, "f  start fresh")
 	lines = append(lines, "c  cancel")
 	if m.repairSendHandoff {

@@ -598,3 +598,13 @@ func (s *Service) syncBoardAfterTicketChange(ctx context.Context, boardID int64)
 	_ = ctx
 	s.Syncer.ScheduleBoardSync(boardID)
 }
+
+func (s *Service) AdoptTicketBranch(ctx context.Context, t storage.Ticket, branch string) error {
+	m, ok := s.Manager.(interface {
+		AdoptTicketBranch(context.Context, storage.Ticket, string) error
+	})
+	if !ok {
+		return fmt.Errorf("branch adoption unavailable")
+	}
+	return m.AdoptTicketBranch(ctx, t, branch)
+}

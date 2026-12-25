@@ -142,9 +142,15 @@ func (l ticketLifecycle) Execute(ctx context.Context, req lifecycleRequest) erro
 				if _, err := service.Rehydrate(ctx, workspace); err != nil {
 					return err
 				}
-			} else if err := service.Validate(ctx, workspace); err != nil {
-				_ = l.manager.Store.MarkWorkspaceState(ctx, workspace.ID, storage.WorkspaceStateRepairNeeded, err.Error())
-				return fmt.Errorf("validate ticket workspace: %w", err)
+			} else if err := service.ValidateCurrent(ctx, workspace); err != nil {
+				_ = l.manager.Store.RecordWorkspaceMismatch(ctx, workspace, err.Error())
+				reason := "validate ticket workspace: " + err.Error()
+				if !req.Ticket.SessionActive && (workspace.State == storage.WorkspaceStateReady || workspace.State == storage.WorkspaceStateRepairNeeded) {
+					if branch, e := service.AdoptionCandidate(ctx, workspace); e == nil {
+						return session.RepairNeededError{Ticket: req.Ticket, Reason: reason, AdoptBranch: branch}
+					}
+				}
+				return errors.New(reason)
 			}
 			fresh, err := l.manager.Store.TicketByID(ctx, req.Ticket.ID)
 			if err != nil {
@@ -277,8 +283,8 @@ func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision,
 		if !ok {
 			return errors.New("ticket has no prepared Git workspace; reopen it and choose a branch")
 		}
-		if err := service.Validate(ctx, launchWorkspace); err != nil {
-			_ = l.manager.Store.MarkWorkspaceState(ctx, launchWorkspace.ID, storage.WorkspaceStateRepairNeeded, err.Error())
+		if err := service.ValidateCurrent(ctx, launchWorkspace); err != nil {
+			_ = l.manager.Store.RecordWorkspaceMismatch(ctx, launchWorkspace, err.Error())
 			return fmt.Errorf("validate ticket workspace: %w", err)
 		}
 		launchCWD = launchWorkspace.LaunchCWD

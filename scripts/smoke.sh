@@ -160,3 +160,82 @@ herdr pane wait-output "$pane" --match "Verify worktree launch" --source recent 
 "$BIN" open T-001 --board "Worktree smoke"
 [[ "$(sqlite3 "$KANBI_DB" "select count(*) from sessions where launch_cwd='$worktree';")" == 1 ]]
 echo "smoke ok (Herdr containers, prompts, refs, focus, actual resume, preserved attempts, CLI worktrees)"
+
+# Keep the real board running against the same isolated server and fake
+# harnesses. Exercise branch repair through Enter, including stale consent.
+herdr pane close "$pane" >/dev/null
+board="$(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["root_pane"]["pane_id"])')"
+printf -v launch 'tty > %q; exec env KANBI_INNER=1 KANBI_CONFIG=%q KANBI_DB=%q KANBI_STATE_DIR=%q KANBI_DATA_DIR=%q TERM=xterm-256color %q --board' "$TMP/board-tty" "$KANBI_CONFIG" "$KANBI_DB" "$KANBI_STATE_DIR" "$KANBI_DATA_DIR" "$BIN"
+herdr pane run "$board" "$launch" >/dev/null
+frame() {
+  local screen
+  for _ in {1..60}; do
+    screen="$(herdr pane read "$board" --source visible --format text)"
+    if [[ "$screen" == *"$1"* && "$screen" != *"${2:-NO_SUCH_LABEL}"* ]]; then
+      printf '%s\n' "$screen"
+      return
+    fi
+    sleep .15
+  done
+  printf 'Missing %s\n%s\n' "$1" "$screen" >&2
+  return 1
+}
+key() { herdr pane send-keys "$board" "$1" >/dev/null; }
+wait_db() {
+  local actual
+  for _ in {1..100}; do
+    actual="$(sqlite3 -cmd '.timeout 2000' "$KANBI_DB" "$1")"
+    [[ "$actual" == "$2" ]] && return 0
+    sleep .15
+  done
+  echo "Expected $2, got $actual for $1" >&2
+  return 1
+}
+frame 'Select board' >/dev/null
+key up
+key enter
+frame 'KANBI / WORKTREE SMOKE' >/dev/null
+record="select branch_name||':'||state from ticket_workspaces where is_current=1"
+active="select count(*) from sessions where workspace_id is not null and is_active=1"
+branch=smoke-ticket
+for size in '160 45' '80 24'; do
+  read -r cols rows <<<"$size"
+  python3 scripts/herdr-fixture.py resize "$TMP/runtime" "$cols" "$rows"
+  for _ in {1..40}; do
+    [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]] && break
+    sleep .1
+  done
+  [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]]
+  wait_db "$active" 0
+  git -C "$worktree" switch -qc "trial-$cols"
+  key enter
+  frame "Adopt current branch: trial-$cols"
+  wait_db "$record" "$branch:repair_needed"
+  git -C "$worktree" switch -q "$branch"
+  key esc
+  frame 'KANBI / WORKTREE SMOKE' 'Session repair needed' >/dev/null
+  wait_db "$record" "$branch:ready"
+  git -C "$worktree" branch -m "rename-$cols"
+  key enter
+  frame "Adopt current branch: rename-$cols"
+  git -C "$worktree" branch -m "final-$cols"
+  key a
+  frame 'checked-out branch changed'
+  wait_db "$record" "$branch:repair_needed"
+  key esc
+  frame 'KANBI / WORKTREE SMOKE' 'Session repair needed' >/dev/null
+  key enter
+  branch="final-$cols"
+  frame "Adopt current branch: $branch"
+  key a
+  wait_db "$record" "$branch:ready"
+  frame 'KANBI / WORKTREE SMOKE' 'Session repair needed' >/dev/null
+  key enter
+  wait_db "$active" 1
+  pane="$(sqlite3 "$KANBI_DB" "select json_extract(mux_metadata,'$.pane_id') from sessions where workspace_id is not null and is_active=1")"
+  herdr pane wait-output "$pane" --match 'FAKE_CODEX_START' --source recent --timeout 10000 >/dev/null
+  herdr pane close "$pane" >/dev/null
+  herdr pane focus "$board" >/dev/null
+  echo "Real worktree recovery PASS ${cols}x${rows}: switch back, stale adoption refused, adopted $branch, reopened"
+done
+wait_db 'select count(*) from sessions where workspace_id is not null' 3

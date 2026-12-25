@@ -232,3 +232,35 @@ func (s *Store) ClearCurrentWorkspace(ctx context.Context, ticketID int64) error
 	_, err := s.db.ExecContext(ctx, `update ticket_workspaces set is_current=0, updated_at=? where ticket_id=? and is_current=1`, time.Now().UTC(), ticketID)
 	return err
 }
+
+// RepairWorkspace commits only the validated snapshot. Adoption additionally
+// requires an idle ticket and exclusive ownership of the destination branch.
+func (s *Store) RepairWorkspace(ctx context.Context, w Workspace, branch string) error {
+	if branch == "" || w.State != WorkspaceStateRepairNeeded || !w.IsCurrent || !w.OwnsWorktree || w.Kind != WorkspaceKindGitWorktree {
+		return errors.New("workspace is not repairable")
+	}
+	res, err := s.db.ExecContext(ctx, `update ticket_workspaces set branch_name=?,state='ready',last_error=null,last_status_json=null,updated_at=?
+ where id=? and ticket_id=? and board_id=? and kind=? and is_current=1 and owns_worktree=1 and retired_at is null and state='repair_needed'
+ and branch_name=? and repository_root=? and common_dir=? and worktree_path=? and launch_subdir=? and launch_cwd=?
+ and exists(select 1 from tickets t where t.id=? and t.board_id=? and t.archived_at is null)
+ and not exists(select 1 from ticket_workspaces other where other.id<>? and other.is_current=1 and other.common_dir=? and other.branch_name=?)
+ and (?=branch_name or not exists(select 1 from sessions where ticket_id=? and is_active=1))`,
+		branch, time.Now().UTC(), w.ID, w.TicketID, w.BoardID, w.Kind, w.BranchName, w.RepositoryRoot, w.CommonDir, w.WorktreePath, w.LaunchSubdir, w.LaunchCWD, w.TicketID, w.BoardID, w.ID, w.CommonDir, branch, branch, w.TicketID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return errors.New("workspace changed, branch already owned, or ticket session active")
+	}
+	return nil
+}
+
+// RecordWorkspaceMismatch never demotes a retired or concurrently changed record.
+func (s *Store) RecordWorkspaceMismatch(ctx context.Context, w Workspace, reason string) error {
+	_, err := s.db.ExecContext(ctx, `update ticket_workspaces set state='repair_needed',last_error=?,updated_at=?
+ where id=? and ticket_id=? and board_id=? and is_current=1 and owns_worktree=1 and retired_at is null
+ and branch_name=? and state=? and state in ('ready','resolving','repair_needed') and (state!='repair_needed' or last_error is not ?)`, reason, time.Now().UTC(), w.ID, w.TicketID, w.BoardID, w.BranchName, w.State, reason)
+	return err
+}

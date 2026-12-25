@@ -9,8 +9,9 @@ import (
 var ErrPromptAlreadySent = errors.New("prompt already sent; open session instead")
 
 type RepairNeededError struct {
-	Ticket storage.Ticket
-	Reason string
+	AdoptBranch string
+	Ticket      storage.Ticket
+	Reason      string
 }
 
 func (e RepairNeededError) Error() string {
