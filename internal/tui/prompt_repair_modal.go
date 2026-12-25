@@ -159,6 +159,13 @@ func (m Model) updateRepair(key tea.KeyMsg) Model {
 			m.repairBranch = ""
 			return m
 		}
+		// Resume already consumed the pause. Complete its pending handoff
+		// through the normal repair path before discarding the checkpoint.
+		if m.repairSendHandoff {
+			m.repairTicket.WorkspaceBranch.String = m.repairBranch
+			m.repairBranch = ""
+			return m.retryRepair()
+		}
 		m.status = "Adopted " + m.repairBranch + " · Enter to reopen"
 		m.clearRepair()
 		m.reload()
@@ -176,19 +183,29 @@ func (m Model) updateRepair(key tea.KeyMsg) Model {
 		m.status = "started fresh " + m.repairTicket.DisplayID
 		m.reload()
 	case "r":
-		if err := m.actions.OpenTicket(m.ctx, m.repairTicket, false); err != nil {
-			m.status = err.Error()
-			return m
-		}
-		m.repairRuntimeReady = true
-		if err := m.finishRepairHandoff(m.repairTicket); err != nil {
-			m.status = "session opened; handoff not sent: " + err.Error() + " · press s to retry"
-			return m
-		}
-		m.clearRepair()
-		m.status = "retried " + m.repairTicket.DisplayID
-		m.reload()
+		return m.retryRepair()
 	}
+	return m
+}
+
+func (m Model) retryRepair() Model {
+	if err := m.actions.OpenTicket(m.ctx, m.repairTicket, false); err != nil {
+		m.repairReason = err.Error()
+		var repair session.RepairNeededError
+		if errors.As(err, &repair) {
+			m.repairBranch = repair.AdoptBranch
+		}
+		m.status = err.Error()
+		return m
+	}
+	m.repairRuntimeReady = true
+	if err := m.finishRepairHandoff(m.repairTicket); err != nil {
+		m.status = "session opened; handoff not sent: " + err.Error() + " · press s to retry"
+		return m
+	}
+	m.clearRepair()
+	m.status = "retried " + m.repairTicket.DisplayID
+	m.reload()
 	return m
 }
 

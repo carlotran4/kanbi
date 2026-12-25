@@ -164,6 +164,12 @@ echo "smoke ok (Herdr containers, prompts, refs, focus, actual resume, preserved
 # Keep the real board running against the same isolated server and fake
 # harnesses. Exercise branch repair through Enter, including stale consent.
 herdr pane close "$pane" >/dev/null
+cat >>"$KANBI_CONFIG" <<'YAML'
+focus:
+  enabled: true
+  limit: 6
+  workflow_keys: ["Open"]
+YAML
 read -r board board_tab < <(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["root_pane"]["pane_id"],r["tab"]["tab_id"])')
 printf -v launch 'tty > %q; exec env KANBI_INNER=1 KANBI_CONFIG=%q KANBI_DB=%q KANBI_STATE_DIR=%q KANBI_DATA_DIR=%q TERM=xterm-256color %q --board' "$TMP/board-tty" "$KANBI_CONFIG" "$KANBI_DB" "$KANBI_STATE_DIR" "$KANBI_DATA_DIR" "$BIN"
 herdr pane run "$board" "$launch" >/dev/null
@@ -243,3 +249,32 @@ for size in '160 45' '80 24'; do
   echo "Real worktree recovery PASS ${cols}x${rows}: switch back, stale adoption refused, adopted $branch, reopened"
 done
 wait_db 'select count(*) from sessions where workspace_id is not null' 3
+
+# Exercise resume-and-send after a rename. The application unpauses before
+# opening the session, so adoption must finish the original handoff itself.
+wait_db "$active" 0
+key p
+frame 'Pause T-001' >/dev/null
+herdr pane send-text "$board" waiting >/dev/null
+key tab
+herdr pane send-text "$board" prepared >/dev/null
+key tab
+herdr pane send-text "$board" checkpoint420 >/dev/null
+frame 'checkpoint420' >/dev/null
+key ctrl+s
+frame 'paused T-001' >/dev/null
+git -C "$worktree" branch -m handoff-branch
+key enter
+frame 'resume + send handoff'
+key s
+frame 'Adopt current branch: handoff-branch'
+key a
+wait_db "$record" 'handoff-branch:ready'
+wait_db "$active and json_extract(mux_metadata,'$.pane_id') is not null" 1
+pane="$(sqlite3 "$KANBI_DB" "select json_extract(mux_metadata,'$.pane_id') from sessions where workspace_id is not null and is_active=1")"
+herdr pane wait-output "$pane" --match 'CODEX_RECEIVED:checkpoint420' --source recent --timeout 10000 >/dev/null
+received="$(herdr pane read "$pane" --source recent --format text)"
+printf '%s\n' "$received"
+[[ "$(grep -c 'CODEX_RECEIVED:checkpoint420' <<<"$received")" == 1 ]]
+wait_db 'select count(*) from sessions where workspace_id is not null' 4
+echo 'Paused branch adoption PASS: reopened once and delivered the saved checkpoint once'

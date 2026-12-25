@@ -94,7 +94,10 @@ If a ticket worktree changes branches, switching back to the recorded branch
 restores readiness on the next successful check or open. For an intentional
 switch or rename, close the ticket session, press Enter on the ticket and
 review the branch shown in the repair dialog. Press `a` to **Adopt current
-branch**, then Enter to reopen. Escape cancels. Adoption updates the ticket’s
+branch**, then Enter to reopen. If you chose resume and send handoff, adoption
+reopens the session and sends the saved checkpoint automatically. If reopening
+fails, retry with `r`. If only delivery fails, `s` retries the handoff without
+reopening the session. Escape cancels. Adoption updates the ticket’s
 workspace record only. It preserves files, local branches and session history.
 Kanbi rechecks the linked worktree, repository, launch directory, branch and
 ownership before saving. A detached HEAD, another ticket’s branch or a live
