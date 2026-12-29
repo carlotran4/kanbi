@@ -236,11 +236,17 @@ func (s *Store) RecordSessionObservationFailure(ctx context.Context, sessionID i
 }
 
 func (s *Store) MarkSessionClosed(ctx context.Context, sessionID int64, status, source, reason string) error {
+	return markSessionClosed(ctx, s.db, sessionID, status, source, reason)
+}
+
+func markSessionClosed(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sessionID int64, status, source, reason string) error {
 	if status == "" {
 		status = kanban.StateClosed
 	}
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `update sessions set status=?, is_active=0, closed_at=?, last_state_change_at=?, last_detected_state=?, last_attention_reason=?, last_detection_source=?, updated_at=? where id=?`,
+	_, err := db.ExecContext(ctx, `update sessions set status=?, is_active=0, closed_at=?, last_state_change_at=?, last_detected_state=?, last_attention_reason=?, last_detection_source=?, updated_at=? where id=?`,
 		status, now, now, status, nullableString(reason), nullableString(source), now, sessionID)
 	return err
 }

@@ -20,15 +20,7 @@ func TestStartFreshCloseFailureDoesNotLaunchOrReplaceAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bin, logPath := writeFakeHerdr(t, map[string]string{})
-	script, err := os.ReadFile(bin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script = []byte(strings.Replace(string(script), `"pane close") echo '' ;;`, `"pane close") echo close-failed >&2; exit 1 ;;`, 1))
-	if err := os.WriteFile(bin, script, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	bin, logPath := writeFakeHerdr(t, map[string]string{"pane close": "__ERROR__"})
 	cfg := config.Defaults(config.Paths{})
 	cfg.Multiplexer.Herdr.Binary = bin
 	manager := NewManager(cfg, store)

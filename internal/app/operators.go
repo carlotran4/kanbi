@@ -28,6 +28,7 @@ func (s *Service) ListOperators(ctx context.Context) ([]storage.Operator, error)
 		if e != nil {
 			return nil, e
 		}
+		scheduledNext := ops[i].NextWake
 		ops[i].State = t.Runtime
 		switch t.Runtime {
 		case "needs_permission", "waiting_for_user", "error", "repair_needed":
@@ -67,6 +68,10 @@ func (s *Service) ListOperators(ctx context.Context) ([]storage.Operator, error)
 		if ops[i].LastError != "" {
 			ops[i].State = "failed"
 			ops[i].Attention = ops[i].LastError
+			if ops[i].RetrySessionID != 0 && ops[i].FreshEachWake && !ops[i].SchedulePaused && scheduledNext != nil && t.SessionID.Int64 == ops[i].RetrySessionID {
+				ops[i].NextWake = scheduledNext
+				ops[i].Attention = "Retry " + scheduledNext.Local().Format("Jan 2 15:04")
+			}
 		}
 	}
 	return ops, nil

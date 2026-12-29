@@ -468,7 +468,7 @@ case "$1 $2" in
   "pane list") echo '` + responses["pane list"] + `' ;;
   "tab create") echo '` + responses["tab create"] + `' ;;
   "pane move") echo '` + responses["pane move"] + `' ;;
-  "pane close") echo '` + responses["pane close"] + `' ;;
+  "pane close") if [ '` + responses["pane close"] + `' = '__ERROR__' ]; then exit 1; fi; echo '` + responses["pane close"] + `' ;;
   "agent get") echo '` + responses["agent get"] + `' ;;
   "agent read") if [ '` + responses["agent read"] + `' = '__ERROR__' ]; then exit 1; elif [ '` + responses["agent read"] + `' = '__NOT_FOUND__' ]; then echo '{"error":{"code":"agent_not_found"}}'; exit 1; else echo '` + responses["agent read"] + `'; fi ;;
   "pane read") if [ '` + responses["agent read"] + `' = '__ERROR__' ]; then exit 1; elif [ '` + responses["agent read"] + `' = '__NOT_FOUND__' ]; then echo '{"code":"pane_not_found"}'; exit 1; else echo '` + responses["agent read"] + `'; fi ;;

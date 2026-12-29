@@ -716,7 +716,7 @@ func (m *Manager) WaitAndSendPrompt(ctx context.Context, adapter multiplexer.Int
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("prompt readiness timeout waiting for %q", ready)
+			return errEditorTimeout{fmt.Errorf("prompt readiness timeout waiting for %q", ready)}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

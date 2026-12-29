@@ -104,14 +104,14 @@ func (a *Adapter) CurrentWorkspace(ctx context.Context) (string, error) {
 
 func (a *Adapter) Launch(ctx context.Context, spec multiplexer.LaunchSpec) (multiplexer.ContainerRef, error) {
 	if err := a.CheckLaunchContract(ctx); err != nil {
-		return multiplexer.ContainerRef{}, err
+		return multiplexer.ContainerRef{}, BeforePromptError{err}
 	}
 	workspaceID := spec.Namespace
 	if workspaceID == "" {
 		var err error
 		workspaceID, err = a.workspaceForLaunch(ctx, spec)
 		if err != nil {
-			return multiplexer.ContainerRef{}, err
+			return multiplexer.ContainerRef{}, BeforePromptError{err}
 		}
 	}
 	return a.launchPaneFirst(ctx, spec, workspaceID)
@@ -220,14 +220,15 @@ func (a *Adapter) launchPaneFirst(ctx context.Context, spec multiplexer.LaunchSp
 	}
 	if err != nil {
 		cause := herdrCommandError("start agent", startOut, err)
-		if kind == "claude" {
-			response := parseObject(startOut)
-			if firstString(response, "error.code") == "agent_not_ready" &&
-				strings.Contains(firstString(response, "error.message"), "blocked during startup") {
+		response := parseObject(startOut)
+		if firstString(response, "error.code") == "agent_not_ready" &&
+			strings.Contains(firstString(response, "error.message"), "blocked during startup") {
+			if kind == "claude" {
 				cause = fmt.Errorf("Claude Code is waiting during startup. Open Claude Code directly in the ticket directory to review its startup prompts, then use Start fresh in Kanbi: %w", cause)
 			}
+			return multiplexer.ContainerRef{}, cleanup(cause)
 		}
-		return multiplexer.ContainerRef{}, cleanup(cause)
+		return multiplexer.ContainerRef{}, cleanup(BeforePromptError{cause})
 	}
 	startInfo := parseObject(startOut)
 	agentTarget := firstString(startInfo, "target", "agent_target", "agentTarget", "agent.name", "name", "result.agent.name")
@@ -380,6 +381,13 @@ func (a *Adapter) SendText(ctx context.Context, ref multiplexer.ContainerRef, te
 // began and could not confirm acceptance.
 var ErrPromptAcceptanceTimeout = errors.New("Herdr could not confirm prompt acceptance")
 
+// BeforePromptError distinguishes startup or editor failure from an
+// ambiguous submission. Any pane created by a failed Launch was cleaned up.
+type BeforePromptError struct{ Err error }
+
+func (e BeforePromptError) Error() string { return e.Err.Error() }
+func (e BeforePromptError) Unwrap() error { return e.Err }
+
 // SubmitPrompt uses Herdr's harness-aware submission instead of racing pasted
 // input with Enter. Wait only for acceptance, not the model's completed turn.
 func (a *Adapter) SubmitPrompt(ctx context.Context, ref multiplexer.ContainerRef, text string, timeout time.Duration) error {
@@ -390,7 +398,7 @@ func (a *Adapter) SubmitPrompt(ctx context.Context, ref multiplexer.ContainerRef
 		timeout = 5 * time.Second
 	}
 	if err := a.waitPromptEditor(ctx, ref, timeout); err != nil {
-		return err
+		return BeforePromptError{err}
 	}
 	// Leave room for Herdr's fixed five-second stalled check even with the
 	// default five-second readiness timeout.

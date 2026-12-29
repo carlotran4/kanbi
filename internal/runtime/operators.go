@@ -231,6 +231,14 @@ func (m *Manager) RefreshOperators(ctx context.Context) error {
 				if e = m.Store.MaterializeRecurring(ctx, o, now, *next); e != nil {
 					return e
 				}
+				// The clock transaction may have released a scheduled failure.
+				o, e = m.Store.Operator(ctx, o.ID)
+				if e != nil {
+					return e
+				}
+				if o.DeletedAt != nil {
+					continue
+				}
 			}
 		}
 		wakes, e := m.Store.OperatorWakeups(ctx, o.ID)
@@ -289,6 +297,10 @@ func (m *Manager) RefreshOperators(ctx context.Context) error {
 			} else {
 				if !t.SessionActive {
 					if e = m.openOperator(ctx, o.ID, true, scheduled.ID); e != nil {
+						var recorded recordedWakeFailure
+						if errors.As(e, &recorded) {
+							continue
+						}
 						if err := m.Store.SetOperatorError(ctx, o.ID, e.Error()); err != nil {
 							return err
 						}
@@ -382,6 +394,11 @@ func (m *Manager) OperatorWakePreview(id int64) (string, string) {
 	before, after := operatorWakeEnvelope(path, "<assigned on wake>")
 	return before + "\n\nWake reason: scheduled check", after
 }
+
+type errEditorTimeout struct{ error }
+type recordedWakeFailure struct{ error }
+
+func (e recordedWakeFailure) Unwrap() error { return e.error }
 
 type operatorWakeContextKey struct{}
 
