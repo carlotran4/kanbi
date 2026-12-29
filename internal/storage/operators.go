@@ -451,11 +451,15 @@ func (s *Store) FailOperatorWakeLaunch(ctx context.Context, id, wakeID, sid int6
 		return err
 	}
 	defer tx.Rollback()
+	// Cancelling the wake cannot establish whether the prompt reached the
+	// harness or the pane closed. Keep ambiguous failures manual even if
+	// pause or cancellation won the race with this transaction.
 	res, err := tx.ExecContext(ctx, `update operators set last_error=?,
  retry_session_id=case when ? and fresh_each_wake=1 and cron<>'' and next_wake is not null then ? end
  where id=? and deleted_at is null
  and exists(select 1 from sessions where id=? and operator_id=operators.id and is_active=1)
- and exists(select 1 from operator_wakeups where id=? and operator_id=operators.id and session_id=? and state='pending' and reason!='run now')`, reason, retry, sid, id, sid, wakeID, sid)
+ and exists(select 1 from operator_wakeups where id=? and operator_id=operators.id and session_id=?
+ and (state='pending' or (state='cancelled' and not ?)) and reason!='run now')`, reason, retry, sid, id, sid, wakeID, sid, retry)
 	if err != nil {
 		return err
 	}

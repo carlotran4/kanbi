@@ -432,3 +432,69 @@ func TestScheduledLaunchRecovery(t *testing.T) {
 		})
 	}
 }
+
+// Place cancellation between the durable launch claim and the failure write.
+// Neither pause nor wake cancellation needs the runtime lock.
+func TestCancelledScheduledLaunch(t *testing.T) {
+	for _, mode := range []string{"cancel", "pause"} {
+		for _, outcome := range []string{"safe", "uncertain"} {
+			t.Run(mode+"/"+outcome, func(t *testing.T) {
+				ctx := t.Context()
+				s, _ := newRuntimeTestStore(t)
+				cfg := config.Defaults(config.Paths{StateDir: t.TempDir(), ConfigFile: filepath.Join(t.TempDir(), "config.yaml")})
+				t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+				cfg.Multiplexer.Herdr.Binary, _ = writeFakeHerdr(t, map[string]string{"workspace list": "[]", "workspace create": `{"id":"ws"}`, "agent start": `{"result":{"agent":{"name":"agent","agent":"claude"}}}`, "agent get": claudeNativeRef, "agent read": "───\n❯ \n───"})
+				m := NewManager(cfg, s)
+				defer m.Close()
+				must := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				due := time.Now().UTC().Add(-time.Hour)
+				o, err := s.CreateOperator(ctx, storage.Operator{Name: "Check", Harness: "claude", CWD: t.TempDir(), Cron: "hourly", Timezone: "UTC", NextWake: &due, FreshEachWake: true})
+				must(err)
+				wake, err := s.QueueOperatorWake(ctx, o.ID, "scheduled check", "cancel me", due)
+				must(err)
+				sid, err := s.ClaimOperatorWakeSession(ctx, o.ID, storage.Session{Harness: o.Harness}, wake)
+				must(err)
+				if mode == "pause" {
+					must(m.PauseOperator(ctx, o.ID, true))
+				} else {
+					must(s.CancelOperatorWake(ctx, wake))
+				}
+				must(s.FailOperatorWakeLaunch(ctx, o.ID, wake, sid, outcome, outcome == "safe"))
+				if mode == "pause" {
+					must(m.PauseOperator(ctx, o.ID, false))
+				}
+				must(s.UpdateOperator(ctx, o))
+				must(m.RefreshOperators(ctx))
+				if outcome == "uncertain" {
+					got, err := s.Operator(ctx, o.ID)
+					must(err)
+					ses, _, err := s.OperatorSession(ctx, o.ID)
+					must(err)
+					if got.LastError != outcome || got.RetrySessionID != 0 || ses.ID != sid || ses.IsActive {
+						t.Fatal("uncertain launch escaped manual recovery", got, ses)
+					}
+					must(s.SetOperatorError(ctx, o.ID, ""))
+					must(m.RefreshOperators(ctx))
+				}
+				ses, _, err := s.OperatorSession(ctx, o.ID)
+				must(err)
+				wakes, err := s.OperatorWakeups(ctx, o.ID)
+				must(err)
+				if !ses.IsActive || ses.ID != sid+1 || len(wakes) != 2 || wakes[0].State != "cancelled" || wakes[1].State != "queued" {
+					t.Fatal(ses, wakes)
+				}
+				must(s.FailOperatorWakeLaunch(ctx, o.ID, wake, sid, "late", false))
+				got, err := s.Operator(ctx, o.ID)
+				must(err)
+				if got.LastError != "" {
+					t.Fatal("late failure replaced newer attempt", got)
+				}
+			})
+		}
+	}
+}
