@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -364,8 +365,13 @@ func TestScheduledLaunchRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			due := time.Now().UTC().Add(-time.Hour)
-			o, err := s.CreateOperator(ctx, storage.Operator{Name: "Check", Harness: "claude", CWD: t.TempDir(), Cron: "hourly", Timezone: "UTC", NextWake: &due, FreshEachWake: true, ScheduledPrompt: "original"})
+			// Keep the next real occurrence well outside the test, even when
+			// concurrent refreshes straddle the hour. Only backdating NextWake
+			// below should advance the schedule.
+			now := time.Now().UTC()
+			cron := fmt.Sprintf("0 %d * * *", now.Add(12*time.Hour).Hour())
+			due := now.Add(-time.Hour)
+			o, err := s.CreateOperator(ctx, storage.Operator{Name: "Check", Harness: "claude", CWD: t.TempDir(), Cron: cron, Timezone: "UTC", NextWake: &due, FreshEachWake: true, ScheduledPrompt: "original"})
 			must(err)
 			fake(false)
 			must(m.RefreshOperators(ctx))
