@@ -333,3 +333,102 @@ func TestFreshWakeRecoversBoundAttempt(t *testing.T) {
 		t.Fatal(mail, err)
 	}
 }
+
+func TestScheduledLaunchRecovery(t *testing.T) {
+	for _, mode := range []string{"editor timeout", "submission uncertain", "cleanup failed", "pause", "disabled", "manual retry", "replacement error", "repeated timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s, _ := newRuntimeTestStore(t)
+			cfg := config.Defaults(config.Paths{StateDir: t.TempDir(), ConfigFile: filepath.Join(t.TempDir(), "config.yaml")})
+			cfg.PromptReadyTimeout = 80 * time.Millisecond
+			t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+			m := NewManager(cfg, s)
+			defer m.Close()
+			fake := func(ready bool) {
+				responses := map[string]string{"workspace list": "[]", "workspace create": `{"id":"ws"}`, "agent start": `{"result":{"agent":{"name":"agent","agent":"claude"}}}`}
+				if ready || mode == "submission uncertain" {
+					responses["agent get"] = claudeNativeRef
+					responses["agent read"] = "───\n❯ \n───"
+				}
+				if !ready && mode == "submission uncertain" {
+					responses["agent prompt"] = "__ERROR__"
+				}
+				if !ready && mode == "cleanup failed" {
+					responses["pane close"] = "__ERROR__"
+				}
+				m.Config.Multiplexer.Herdr.Binary, _ = writeFakeHerdr(t, responses)
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			due := time.Now().UTC().Add(-time.Hour)
+			o, err := s.CreateOperator(ctx, storage.Operator{Name: "Check", Harness: "claude", CWD: t.TempDir(), Cron: "hourly", Timezone: "UTC", NextWake: &due, FreshEachWake: true, ScheduledPrompt: "original"})
+			must(err)
+			fake(false)
+			must(m.RefreshOperators(ctx))
+			o, err = s.Operator(ctx, o.ID)
+			must(err)
+			first, ok, err := s.OperatorSession(ctx, o.ID)
+			if err != nil || !ok || first.IsActive || first.Status != "error" || o.LastError == "" {
+				t.Fatal(first, o, err)
+			}
+			if mode == "editor timeout" && !strings.Contains(o.LastError, "prompt editor") {
+				t.Fatal(o.LastError)
+			}
+			fake(mode != "repeated timeout")
+			must(m.RefreshOperators(ctx))
+			latest, _, _ := s.OperatorSession(ctx, o.ID)
+			if latest.ID != first.ID {
+				t.Fatal("retry before next tick")
+			}
+			switch mode {
+			case "pause":
+				must(m.PauseOperator(ctx, o.ID, true))
+			case "manual retry":
+				must(s.SetOperatorError(ctx, o.ID, ""))
+			default:
+				o.NextWake = &due
+				if mode == "replacement error" {
+					must(s.SetOperatorError(ctx, o.ID, "resume failed"))
+				}
+				if mode == "disabled" {
+					o.FreshEachWake = false
+				}
+				must(s.UpdateOperator(ctx, o))
+			}
+			done := make(chan error, 2)
+			for range 2 {
+				go func() { done <- m.RefreshOperators(ctx) }()
+			}
+			for range 2 {
+				must(<-done)
+			}
+			latest, _, err = s.OperatorSession(ctx, o.ID)
+			must(err)
+			wakes, err := s.OperatorWakeups(ctx, o.ID)
+			must(err)
+			mail, err := s.SessionInbox(ctx, -o.ID, false)
+			must(err)
+			got, err := s.Operator(ctx, o.ID)
+			must(err)
+			if mode == "repeated timeout" {
+				if latest.ID != first.ID+1 || latest.IsActive || got.RetrySessionID != latest.ID || len(mail) != 0 || len(wakes) != 1 || wakes[0].State != "pending" {
+					t.Fatal(latest, got, mail, wakes)
+				}
+				return
+			}
+			if mode != "editor timeout" && mode != "manual retry" {
+				if latest.ID != first.ID || len(mail) != 0 {
+					t.Fatal("unsafe retry", latest, mail)
+				}
+				return
+			}
+			if !latest.IsActive || latest.ID != first.ID+1 || got.LastError != "" || len(wakes) != 1 || wakes[0].SessionID != latest.ID || wakes[0].State != "queued" || len(mail) != 1 || !strings.Contains(mail[0].Body, "original") {
+				t.Fatal(latest, got, wakes, mail)
+			}
+		})
+	}
+}

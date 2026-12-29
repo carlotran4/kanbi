@@ -170,6 +170,21 @@ focus:
   limit: 6
   workflow_keys: ["Open"]
 YAML
+# The board uses a gated fake Pi for scheduled launch recovery below.
+cat >"$TMP/gated-pi" <<EOF
+#!/bin/sh
+if [ ! -f "$TMP/ready" ]; then
+  echo waiting
+  exec sleep 90
+fi
+exec "$FAKE_PI"
+EOF
+chmod +x "$TMP/gated-pi"
+python3 - "$KANBI_CONFIG" "$FAKE_PI" "$TMP/gated-pi" <<'PYTHON'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace(sys.argv[2], sys.argv[3]).replace('prompt_mode: "arg"', 'prompt_mode: "paste"', 1))
+PYTHON
 read -r board board_tab < <(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["root_pane"]["pane_id"],r["tab"]["tab_id"])')
 printf -v launch 'tty > %q; exec env KANBI_INNER=1 KANBI_CONFIG=%q KANBI_DB=%q KANBI_STATE_DIR=%q KANBI_DATA_DIR=%q TERM=xterm-256color %q --board' "$TMP/board-tty" "$KANBI_CONFIG" "$KANBI_DB" "$KANBI_STATE_DIR" "$KANBI_DATA_DIR" "$BIN"
 herdr pane run "$board" "$launch" >/dev/null
@@ -197,6 +212,14 @@ wait_db() {
   echo "Expected $2, got $actual for $1" >&2
   return 1
 }
+resize_board() {
+  python3 scripts/herdr-fixture.py resize "$TMP/runtime" "$cols" "$rows"
+  for _ in {1..40}; do
+    [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]] && break
+    sleep .1
+  done
+  [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]]
+}
 frame 'Select board' >/dev/null
 key up
 key enter
@@ -206,12 +229,7 @@ active="select count(*) from sessions where workspace_id is not null and is_acti
 branch=smoke-ticket
 for size in '160 45' '80 24'; do
   read -r cols rows <<<"$size"
-  python3 scripts/herdr-fixture.py resize "$TMP/runtime" "$cols" "$rows"
-  for _ in {1..40}; do
-    [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]] && break
-    sleep .1
-  done
-  [[ "$(stty size <"$(cat "$TMP/board-tty")")" == "$rows $cols" ]]
+  resize_board
   wait_db "$active" 0
   git -C "$worktree" switch -qc "trial-$cols"
   key enter
@@ -278,3 +296,37 @@ printf '%s\n' "$received"
 [[ "$(grep -c 'CODEX_RECEIVED:checkpoint420' <<<"$received")" == 1 ]]
 wait_db 'select count(*) from sessions where workspace_id is not null' 4
 echo 'Paused branch adoption PASS: reopened once and delivered the saved checkpoint once'
+
+herdr tab focus "$board_tab" >/dev/null
+"$BIN" operators create --name Recovery --harness pi --cwd "$TMP" --schedule '0 0 1 1 *' --timezone UTC --fresh-each-wake --prompt 'Inspect fixture'
+tick() {
+  sqlite3 -cmd '.timeout 2000' "$KANBI_DB" "update operators set next_wake='2000-01-01 00:00:00+00:00' where name='Recovery'"
+}
+tick
+wait_db "select count(*) from operators where last_error like '%readiness timeout%' and retry_session_id is not null" 1
+herdr tab focus "$board_tab" >/dev/null
+key shift+o
+frame 'Retry ' >/dev/null
+for size in '160 45' '80 24'; do
+  read -r cols rows <<<"$size"
+  resize_board
+  screen="$(frame 'Retry ')"
+  printf '%s\n' "$screen"
+  [[ "$screen" == *Recovery* && "$screen" == *failed* ]]
+  echo "Scheduled retry card PASS ${cols}x${rows}"
+done
+touch "$TMP/ready"
+sleep 3
+attempts='select count(*) from sessions where operator_id is not null'
+wait_db "$attempts" 1
+tick
+wait_db "select count(*) from session_messages where recipient<0 and request_key like 'operator-wake-%'" 1
+wait_db "$attempts" 2
+wait_db "$attempts and is_active=0 and status='error'" 1
+"$BIN" operators list | tee "$TMP/operators.json"
+python3 - "$TMP/operators.json" <<'PY'
+import json, sys
+op, = json.load(open(sys.argv[1]))
+assert op["fresh_each_wake"] and not op["last_error"]
+PY
+echo 'Scheduled fresh recovery PASS: two attempts, one wake'

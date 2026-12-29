@@ -11,6 +11,15 @@ import (
 	"time"
 )
 
+func migrateOperatorRetry(ctx context.Context, tx *sql.Tx) error {
+	cols, err := tableColumns(ctx, tx, "operators")
+	if err != nil || cols["retry_session_id"] {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "alter table operators add column retry_session_id integer")
+	return err
+}
+
 func migrateFreshEachWake(ctx context.Context, tx *sql.Tx) error {
 	cols, err := tableColumns(ctx, tx, "operators")
 	if err != nil || cols["fresh_each_wake"] {
@@ -127,14 +136,15 @@ type Operator struct {
 	SchedulePaused  bool       `json:"schedule_paused"`
 	NextWake        *time.Time `json:"next_wake"`
 	LastWake        *time.Time `json:"last_wake"`
+	RetrySessionID  int64      `json:"-"`
 	LastError       string     `json:"last_error"`
 	DeletedAt       *time.Time `json:"deleted_at"`
 }
 
-const operatorSelect = `select id,name,harness,cwd,cron,timezone,scheduled_prompt,fresh_each_wake,schedule_paused,next_wake,last_wake,last_error,deleted_at from operators`
+const operatorSelect = `select id,name,harness,cwd,cron,timezone,scheduled_prompt,fresh_each_wake,schedule_paused,next_wake,last_wake,last_error,coalesce(retry_session_id,0),deleted_at from operators`
 
 func scanOperator(row messageScanner) (o Operator, err error) {
-	err = row.Scan(&o.ID, &o.Name, &o.Harness, &o.CWD, &o.Cron, &o.Timezone, &o.ScheduledPrompt, &o.FreshEachWake, &o.SchedulePaused, &o.NextWake, &o.LastWake, &o.LastError, &o.DeletedAt)
+	err = row.Scan(&o.ID, &o.Name, &o.Harness, &o.CWD, &o.Cron, &o.Timezone, &o.ScheduledPrompt, &o.FreshEachWake, &o.SchedulePaused, &o.NextWake, &o.LastWake, &o.LastError, &o.RetrySessionID, &o.DeletedAt)
 	return
 }
 func (s *Store) Operator(ctx context.Context, id int64) (Operator, error) {
@@ -188,6 +198,9 @@ func (s *Store) PauseOperator(ctx context.Context, id int64, paused bool, next *
 		return e
 	}
 	if paused {
+		if _, e = tx.ExecContext(ctx, `update operators set last_error='',retry_session_id=null where id=? and retry_session_id in (select session_id from operator_wakeups where operator_id=? and reason='scheduled check' and state='pending')`, id, id); e != nil {
+			return e
+		}
 		// A deliberate pause consumes missed recurring checks, while preserving
 		// each one-time followup and all peer mail independently.
 		if _, e = tx.ExecContext(ctx, `update session_messages set state='acknowledged',notification_status='notified',notification_error='recurring check cancelled by intentional schedule pause' where sender=0 and recipient=? and notification_status in ('pending','deferred') and request_key in (select 'operator-wake-'||id from operator_wakeups where operator_id=? and reason='scheduled check'); update operator_wakeups set state='cancelled' where operator_id=? and reason='scheduled check' and state in ('pending','queued')`, -id, id, id); e != nil {
@@ -236,7 +249,7 @@ func (s *Store) ClaimOperatorWakeSession(ctx context.Context, id int64, ses Sess
 	// Bind the pending wake atomically so a retry after launch but before
 	// mailbox insertion does not rotate the same conversation twice.
 	if wakeID != 0 {
-		r, e = tx.ExecContext(ctx, `update operator_wakeups set session_id=?,error='' where id=? and operator_id=? and state='pending' and exists(select 1 from operators where id=? and schedule_paused=0 and fresh_each_wake=1)`, sid, wakeID, id, id)
+		r, e = tx.ExecContext(ctx, `update operator_wakeups set session_id=?,error='' where id=? and operator_id=? and state='pending' and exists(select 1 from operators where id=? and schedule_paused=0 and fresh_each_wake=1 and last_error='' and deleted_at is null)`, sid, wakeID, id, id)
 		if e != nil {
 			return 0, e
 		}
@@ -330,6 +343,9 @@ func (s *Store) CancelOperatorWake(ctx context.Context, id int64) error {
 	if e = requireAffected(r, e); e != nil {
 		return e
 	}
+	if _, e = tx.ExecContext(ctx, `update operators set last_error='',retry_session_id=null where retry_session_id=(select session_id from operator_wakeups where id=?)`, id); e != nil {
+		return e
+	}
 	_, e = tx.ExecContext(ctx, `update session_messages set state='acknowledged',notification_status='notified',notification_error='wakeup cancelled explicitly' where sender=0 and request_key=? and notification_status in ('pending','deferred')`, fmt.Sprintf("operator-wake-%d", id))
 	if e != nil {
 		return e
@@ -351,6 +367,15 @@ func (s *Store) MaterializeRecurring(ctx context.Context, o Operator, now, next 
 	}
 	n, _ := r.RowsAffected()
 	if n == 1 {
+		// Only the transaction advancing the fixed clock can release a failed
+		// launch. A newer attempt, cancelled wake or changed policy invalidates it.
+		if _, e = tx.ExecContext(ctx, `update operators set last_error='',retry_session_id=null
+ where id=? and fresh_each_wake=1 and cron<>'' and retry_session_id is not null
+ and retry_session_id=(select max(id) from sessions where operator_id=operators.id)
+ and exists(select 1 from sessions where id=operators.retry_session_id and is_active=0 and status='error')
+ and exists(select 1 from operator_wakeups where operator_id=operators.id and state='pending' and session_id=operators.retry_session_id)`, o.ID); e != nil {
+			return e
+		}
 		_, e = tx.ExecContext(ctx, `insert or ignore into operator_wakeups(operator_id,reason,prompt,due_at,created_at) values(?,'scheduled check',?,?,?)`, o.ID, o.ScheduledPrompt, now, now)
 		if e != nil {
 			return e
@@ -359,7 +384,7 @@ func (s *Store) MaterializeRecurring(ctx context.Context, o Operator, now, next 
 	return tx.Commit()
 }
 func (s *Store) SetOperatorError(ctx context.Context, id int64, reason string) error {
-	_, e := s.db.ExecContext(ctx, `update operators set last_error=? where id=?`, reason, id)
+	_, e := s.db.ExecContext(ctx, `update operators set last_error=?,retry_session_id=null where id=?`, reason, id)
 	return e
 }
 
@@ -416,4 +441,36 @@ func (s *Store) ReconcileOperatorReceipts(ctx context.Context) error {
 	_, e := s.db.ExecContext(ctx, `update operator_wakeups set state='completed',submitted_at=(select notified_at from session_messages where sender=0 and recipient=-operator_id and request_key='operator-wake-'||operator_wakeups.id) where state='queued' and exists(select 1 from session_messages where sender=0 and recipient=-operator_id and request_key='operator-wake-'||operator_wakeups.id and notification_status='notified');
  update operators set last_wake=(select max(submitted_at) from operator_wakeups where operator_id=operators.id) where exists(select 1 from operator_wakeups where operator_id=operators.id and submitted_at is not null)`)
 	return e
+}
+
+// FailOperatorWakeLaunch records the failed attempt and its retry policy in
+// one commit, even when the caller's editor wait exhausted its deadline.
+func (s *Store) FailOperatorWakeLaunch(ctx context.Context, id, wakeID, sid int64, reason string, retry bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `update operators set last_error=?,
+ retry_session_id=case when ? and fresh_each_wake=1 and cron<>'' and next_wake is not null then ? end
+ where id=? and deleted_at is null
+ and exists(select 1 from sessions where id=? and operator_id=operators.id and is_active=1)
+ and exists(select 1 from operator_wakeups where id=? and operator_id=operators.id and session_id=? and state='pending' and reason!='run now')`, reason, retry, sid, id, sid, wakeID, sid)
+	if err != nil {
+		return err
+	}
+	// Cancellation may have consumed the wake during startup. Retire only
+	// our own claim and leave the cancellation intact.
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		var owned bool
+		if err = tx.QueryRowContext(ctx, `select exists(select 1 from sessions where id=? and operator_id=? and is_active=1)`, sid, id).Scan(&owned); err != nil || !owned {
+			return err
+		}
+	}
+	if err = markSessionClosed(ctx, tx, sid, "error", "system", reason); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -315,12 +315,20 @@ func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision,
 			return err
 		}
 	}
+	// Only opt in at a known pre-submission failure with verified cleanup.
+	retryable := false
 	failClaim := func(cause error) error {
 		if l.manager.Store == nil || claimID == 0 {
 			return cause
 		}
 		saveCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
+		if wakeID != 0 && !resuming {
+			if markErr := l.manager.Store.FailOperatorWakeLaunch(saveCtx, ticket.OperatorID, wakeID, claimID, cause.Error(), retryable); markErr != nil {
+				return errors.Join(cause, fmt.Errorf("record scheduled launch failure: %w", markErr))
+			}
+			return recordedWakeFailure{cause}
+		}
 		if markErr := l.manager.Store.FailSessionLaunch(saveCtx, claimID, cause.Error()); markErr != nil {
 			return errors.Join(cause, fmt.Errorf("mark launch failed: %w", markErr))
 		}
@@ -354,6 +362,8 @@ func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision,
 		containerRef, err = adapter.Launch(ctx, multiplexer.LaunchSpec{Name: name, CWD: launchCWD, Command: command, AgentKind: ticket.Harness, Namespace: namespace})
 	}
 	if err != nil {
+		_, beforePrompt := err.(herdrmux.BeforePromptError)
+		retryable = beforePrompt && !promptAlreadySent
 		err = failClaim(err)
 		if resuming {
 			return ResumeFailedError{Ticket: ticket, Err: err}
@@ -527,6 +537,11 @@ func (l ticketLifecycle) launch(ctx context.Context, decision lifecycleDecision,
 		if promptErr != nil {
 			if cleanupErr := l.cleanupLaunchedContainer(ctx, containerRef); cleanupErr != nil {
 				promptErr = errors.Join(promptErr, fmt.Errorf("cleanup failed container: %w", cleanupErr))
+			} else {
+				switch promptErr.(type) {
+				case herdrmux.BeforePromptError, errEditorTimeout:
+					retryable = true
+				}
 			}
 			return PromptReadyError{WindowName: name, Prompt: renderedPrompt, Ready: ready, Err: failClaim(promptErr)}
 		}

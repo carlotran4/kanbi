@@ -123,6 +123,16 @@ transport outcomes retain the mailbox's uncertain fence and require explicit
 `kanbi messages retry ID` after inspecting the session. There are no automatic
 retries of failed turns or failed resume operations.
 
+With Fresh each wake enabled, a scheduled launch that fails before submitting
+initialization (for example, an editor timeout) can retry after successful
+cleanup. The card shows the next recurring check in local time. The pending
+wake survives, with at most one automatic attempt per recurring occurrence.
+Missed checks coalesce even if the machine slept during startup. Kanbi keeps
+the failed attempt and its diagnostic without trying to infer sleep from time.
+A followup without a recurring schedule needs manual retry. Uncertain submission
+or cleanup, failed resumes and errors from older versions also require manual
+recovery. Inspect the attempt before using `kanbi operators retry ID`.
+
 The board process owns one cancellable, joined in-process scheduling worker.
 Multiple instances serialize runtime operations through Kanbi's existing database
 runtime lock; SQLite independently deduplicates wake materialization and mailbox
