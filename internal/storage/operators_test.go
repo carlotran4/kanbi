@@ -335,14 +335,58 @@ func TestCoreOperatorClaimPreservesHost(t *testing.T) {
 
 func TestFreshEachWakeUpgrade(t *testing.T) {
 	s, ctx, o := operatorFixture(t)
-	if _, err := s.db.ExecContext(ctx, "alter table operators drop column fresh_each_wake; delete from schema_migrations where version=15"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "alter table operators drop column fresh_each_wake; alter table operators drop column retry_session_id; delete from schema_migrations where version>=15"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Operator(ctx, o.ID)
-	if err != nil || got.Name != o.Name || got.FreshEachWake {
+	if err != nil || got.Name != o.Name || got.FreshEachWake || got.RetrySessionID != 0 {
 		t.Fatal(got, err)
+	}
+}
+
+func TestScheduledLaunchFailureOwnership(t *testing.T) {
+	s, ctx, o := operatorFixture(t)
+	now := time.Now().UTC()
+	o.Cron, o.NextWake, o.FreshEachWake = "hourly", &now, true
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	must(s.UpdateOperator(ctx, o))
+	sender, _ := messageEndpoints(t, s, ctx)
+	msg, err := s.SendSessionMessage(ctx, sender, -o.ID, "pending", "inspect", 0)
+	must(err)
+	wake, err := s.QueueOperatorWake(ctx, o.ID, "followup", "first", now)
+	must(err)
+	other, err := s.QueueOperatorWake(ctx, o.ID, "followup", "second", now)
+	must(err)
+	sid, err := s.ClaimOperatorWakeSession(ctx, o.ID, Session{Harness: o.Harness}, wake)
+	must(err)
+	must(s.FailOperatorWakeLaunch(ctx, o.ID, other, sid, "stale", true))
+	ses, _, err := s.OperatorSession(ctx, o.ID)
+	must(err)
+	if !ses.IsActive {
+		t.Fatal("unrelated wake closed launch")
+	}
+	must(s.FailOperatorWakeLaunch(ctx, o.ID, wake, sid, "timeout", true))
+	got, err := s.Operator(ctx, o.ID)
+	must(err)
+	if got.RetrySessionID != sid {
+		t.Fatal(got)
+	}
+	must(s.CancelOperatorWake(ctx, wake))
+	got, err = s.Operator(ctx, o.ID)
+	must(err)
+	wakes, err := s.OperatorWakeups(ctx, o.ID)
+	must(err)
+	mail, err := s.SessionInbox(ctx, -o.ID, false)
+	must(err)
+	if got.LastError != "" || got.RetrySessionID != 0 || len(wakes) != 2 || wakes[1].State != "pending" || len(mail) != 1 || mail[0].ID != msg.ID {
+		t.Fatal(got, wakes, mail)
 	}
 }

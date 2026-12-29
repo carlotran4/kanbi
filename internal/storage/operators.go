@@ -465,7 +465,8 @@ func (s *Store) FailOperatorWakeLaunch(ctx context.Context, id, wakeID, sid int6
 		return err
 	} else if n == 0 {
 		var owned bool
-		if err = tx.QueryRowContext(ctx, `select exists(select 1 from sessions where id=? and operator_id=? and is_active=1)`, sid, id).Scan(&owned); err != nil || !owned {
+		if err = tx.QueryRowContext(ctx, `select exists(select 1 from sessions s join operator_wakeups w on w.session_id=s.id
+ where s.id=? and s.operator_id=? and s.is_active=1 and w.operator_id=s.operator_id and w.id=? and w.state in ('pending','cancelled'))`, sid, id, wakeID).Scan(&owned); err != nil || !owned {
 			return err
 		}
 	}
