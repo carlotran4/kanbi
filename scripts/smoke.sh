@@ -185,6 +185,24 @@ import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 p.write_text(p.read_text().replace(sys.argv[2], sys.argv[3]).replace('prompt_mode: "arg"', 'prompt_mode: "paste"', 1))
 PYTHON
+# Concurrent CLI submissions before the board starts must only record one wake.
+"$BIN" operators create --name Intake --harness pi --cwd "$TMP" --fresh-each-wake >"$TMP/intake.json"
+intake="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$TMP/intake.json")"
+pids=()
+for n in 1 2 3 4; do
+  printf '%s' 'New item' | "$BIN" operators trigger intake --event-id fixture:42 --stdin >"$TMP/event-$n.json" &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+python3 - "$TMP"/event-*.json <<'PY'
+import json, sys
+events = [json.load(open(p)) for p in sys.argv[1:]]
+assert sorted(e["status"] for e in events) == ["duplicate"] * 3 + ["queued"], events
+assert len({e["wake_id"] for e in events}) == 1, events
+PY
+[[ "$(sqlite3 "$KANBI_DB" 'select count(*) from sessions where operator_id is not null')" == 0 ]]
+"$BIN" operators pause "$intake"
+echo 'Offline trigger PASS: four submissions, one wake, no launch'
 read -r board board_tab < <(herdr workspace create --cwd "$TMP" --label recovery --focus | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["root_pane"]["pane_id"],r["tab"]["tab_id"])')
 printf -v launch 'tty > %q; exec env KANBI_INNER=1 KANBI_CONFIG=%q KANBI_DB=%q KANBI_STATE_DIR=%q KANBI_DATA_DIR=%q TERM=xterm-256color %q --board' "$TMP/board-tty" "$KANBI_CONFIG" "$KANBI_DB" "$KANBI_STATE_DIR" "$KANBI_DATA_DIR" "$BIN"
 herdr pane run "$board" "$launch" >/dev/null
@@ -326,7 +344,26 @@ wait_db "$attempts and is_active=0 and status='error'" 1
 "$BIN" operators list | tee "$TMP/operators.json"
 python3 - "$TMP/operators.json" <<'PY'
 import json, sys
-op, = json.load(open(sys.argv[1]))
+op, = [o for o in json.load(open(sys.argv[1])) if o["name"] == "Recovery"]
 assert op["fresh_each_wake"] and not op["last_error"]
 PY
 echo 'Scheduled fresh recovery PASS: two attempts, one wake'
+
+herdr tab focus "$board_tab" >/dev/null
+event="select state from operator_wakeups where operator_id=$intake and event_id='fixture:42'"
+wait_db "$event" pending
+for size in '160 45' '80 24'; do
+  read -r cols rows <<<"$size"
+  resize_board
+  screen="$(frame 'Schedule paused')"
+  printf '%s\n' "$screen"
+  [[ "$screen" == *Intake* ]]
+  echo "Paused trigger PASS ${cols}x${rows}"
+done
+"$BIN" operators resume "$intake"
+wait_db "$event" queued
+"$BIN" operators trigger "operator:$intake" --event-id fixture:42 --prompt 'New item' | grep -q duplicate
+wait_db "select count(*) from sessions where operator_id=$intake" 1
+wait_db "select count(*) from session_messages where recipient=-$intake and body like '%fixture:42%New item%'" 1
+"$BIN" operators wakeups list "$intake"
+echo 'Trigger recovery PASS: resumed with one attempt and one mailbox entry'

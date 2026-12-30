@@ -297,6 +297,7 @@ func (s *Store) DeferOperatorWake(ctx context.Context, id int64, reason string) 
 }
 
 type OperatorWakeup struct {
+	EventID    string    `json:"event_id,omitempty"`
 	SessionID  int64     `json:"-"`
 	ID         int64     `json:"id"`
 	OperatorID int64     `json:"operator_id"`
@@ -318,7 +319,7 @@ func (s *Store) QueueOperatorWake(ctx context.Context, id int64, reason, prompt 
 	return r.LastInsertId()
 }
 func (s *Store) OperatorWakeups(ctx context.Context, id int64) ([]OperatorWakeup, error) {
-	rows, e := s.db.QueryContext(ctx, `select id,operator_id,reason,prompt,due_at,state,error,coalesce(session_id,0) from operator_wakeups where operator_id=? order by id`, id)
+	rows, e := s.db.QueryContext(ctx, `select id,operator_id,reason,prompt,due_at,state,error,coalesce(session_id,0),coalesce(event_id,'') from operator_wakeups where operator_id=? order by id`, id)
 	if e != nil {
 		return nil, e
 	}
@@ -326,7 +327,7 @@ func (s *Store) OperatorWakeups(ctx context.Context, id int64) ([]OperatorWakeup
 	out := []OperatorWakeup{}
 	for rows.Next() {
 		var w OperatorWakeup
-		if e = rows.Scan(&w.ID, &w.OperatorID, &w.Reason, &w.Prompt, &w.DueAt, &w.State, &w.Error, &w.SessionID); e != nil {
+		if e = rows.Scan(&w.ID, &w.OperatorID, &w.Reason, &w.Prompt, &w.DueAt, &w.State, &w.Error, &w.SessionID, &w.EventID); e != nil {
 			return nil, e
 		}
 		out = append(out, w)
@@ -404,7 +405,11 @@ func (s *Store) EnqueueOperatorWakeMessage(ctx context.Context, w OperatorWakeup
 	if n == 0 {
 		return tx.Commit()
 	}
-	_, e = tx.ExecContext(ctx, `insert into session_messages(sender,recipient,request_key,body,created_at) values(0,?,?,?,?)`, -w.OperatorID, fmt.Sprintf("operator-wake-%d", w.ID), "Wake reason: "+w.Reason+"\n\n"+w.Prompt, time.Now().UTC())
+	body := "Wake reason: " + w.Reason + "\n\n" + w.Prompt
+	if w.EventID != "" {
+		body = "Wake reason: " + EventWakeReason + "\nEvent ID: " + w.EventID + "\nUntrusted event data:\n" + w.Prompt
+	}
+	_, e = tx.ExecContext(ctx, `insert into session_messages(sender,recipient,request_key,body,created_at) values(0,?,?,?,?)`, -w.OperatorID, fmt.Sprintf("operator-wake-%d", w.ID), body, time.Now().UTC())
 	if e != nil {
 		return e
 	}

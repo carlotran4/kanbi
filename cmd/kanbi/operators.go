@@ -23,6 +23,9 @@ func runOperators(ctx context.Context, cfg config.Config, args []string) error {
 			}
 			return writeJSON(os.Stdout, ops)
 		}
+		if args[0] == "trigger" {
+			return triggerOperator(ctx, c.store, args[1:], os.Stdin)
+		}
 		if args[0] == "create" || args[0] == "edit" {
 			edit := args[0] == "edit"
 			o := storage.Operator{Harness: cfg.DefaultHarness, Timezone: "UTC"}
@@ -167,4 +170,40 @@ func runOperators(ctx context.Context, cfg config.Config, args []string) error {
 			return fmt.Errorf("unknown operators command %q", args[0])
 		}
 	})
+}
+
+func triggerOperator(ctx context.Context, s *storage.Store, args []string, stdin io.Reader) error {
+	usage := errors.New("usage: operators trigger ID|operator:ID|NAME --event-id KEY (--prompt TEXT | --stdin)")
+	if len(args) < 1 {
+		return usage
+	}
+	f := flag.NewFlagSet("trigger", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	key := f.String("event-id", "", "stable event ID")
+	prompt := f.String("prompt", "", "event summary")
+	pipe := f.Bool("stdin", false, "read event summary from stdin")
+	if err := f.Parse(args[1:]); err != nil || f.NArg() != 0 {
+		return usage
+	}
+	hasPrompt := false
+	f.Visit(func(v *flag.Flag) {
+		if v.Name == "prompt" {
+			hasPrompt = true
+		}
+	})
+	if hasPrompt == *pipe {
+		return usage
+	}
+	if *pipe {
+		b, err := io.ReadAll(io.LimitReader(stdin, storage.MaxEventPromptBytes+1))
+		if err != nil {
+			return err
+		}
+		*prompt = string(b)
+	}
+	result, err := s.TriggerOperator(ctx, args[0], *key, *prompt)
+	if err != nil {
+		return err
+	}
+	return writeJSON(os.Stdout, result)
 }

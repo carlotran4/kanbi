@@ -77,3 +77,68 @@ func TestOperatorsCLIConfigurationAndFollowups(t *testing.T) {
 		t.Fatal(ops, e)
 	}
 }
+
+func TestOperatorTriggerCLI(t *testing.T) {
+	run, open := setupCLI(t)
+	create := func(name string) string {
+		raw := captureStdout(t, func() error {
+			return run("operators", "create", "--name", name, "--harness", "pi", "--cwd", t.TempDir())
+		})
+		var op storage.Operator
+		if err := json.Unmarshal([]byte(raw), &op); err != nil {
+			t.Fatal(err)
+		}
+		return strconv.FormatInt(op.ID, 10)
+	}
+	id := create("Intake")
+	submit := func(target, status string) int64 {
+		raw := captureStdout(t, func() error {
+			return run("operators", "trigger", target, "--event-id", "mail:42", "--prompt", "New mail")
+		})
+		var got storage.OperatorTriggerResult
+		if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Status != status || got.WakeID <= 0 || strconv.FormatInt(got.OperatorID, 10) != id || strings.Contains(raw, "New mail") {
+			t.Fatal(raw, err)
+		}
+		return got.WakeID
+	}
+	first := submit("intake", "queued")
+	if submit("operator:"+id, "duplicate") != first || submit(id, "duplicate") != first {
+		t.Fatal("unstable wake ID")
+	}
+	for _, args := range [][]string{
+		{"--prompt", "missing key"}, {"--event-id", "bad key", "--prompt", "summary"}, {"--event-id", strings.Repeat("a", 201), "--prompt", "summary"},
+		{"--event-id", "mail:42", "--prompt", "changed"}, {"--event-id", "new"}, {"--event-id", "new", "--prompt", "  "},
+		{"--event-id", "new", "--prompt", "ok", "--stdin"}, {"--event-id", "new", "--prompt", "\x1b[31m"}, {"--event-id", "new", "--prompt", "x", "extra"},
+	} {
+		if err := run(append([]string{"operators", "trigger", id}, args...)...); err == nil {
+			t.Fatal(args)
+		}
+	}
+	s := open()
+	if err := triggerOperator(t.Context(), s, []string{id, "--event-id", "large", "--stdin"}, strings.NewReader(strings.Repeat("x", storage.MaxEventPromptBytes+1))); err == nil {
+		t.Fatal("oversize stdin")
+	}
+	if _, ok, err := s.OperatorSession(t.Context(), 1); ok || err != nil {
+		t.Fatal("launched offline", err)
+	}
+	if err := run("operators", "wakeups", "cancel", strconv.FormatInt(first, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if submit(id, "duplicate") != first {
+		t.Fatal("revived cancelled wake")
+	}
+	second := create("INTAKE")
+	if err := run("operators", "trigger", "intake", "--event-id", "a", "--prompt", "x"); err == nil {
+		t.Fatal("ambiguous name")
+	}
+	if err := run("operators", "delete", id); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("operators", "trigger", id, "--event-id", "mail:42", "--prompt", "New mail"); err == nil {
+		t.Fatal("retired address")
+	}
+	id = second
+	if submit(id, "queued") == first {
+		t.Fatal("key not scoped by Operator")
+	}
+}
