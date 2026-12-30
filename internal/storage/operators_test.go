@@ -390,3 +390,74 @@ func TestScheduledLaunchFailureOwnership(t *testing.T) {
 		t.Fatal(got, wakes, mail)
 	}
 }
+
+func TestOperatorTriggerUpgradeAndReceipt(t *testing.T) {
+	s, ctx, o := operatorFixture(t)
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	prior, e := s.QueueOperatorWake(ctx, o.ID, "one-time follow-up", "keep", time.Now())
+	must(e)
+	_, e = s.db.ExecContext(ctx, "drop index operator_event_id; alter table operator_wakeups drop column event_id; delete from schema_migrations where version=17")
+	must(e)
+	must(s.migrate(ctx))
+	must(s.PauseOperator(ctx, o.ID, true, nil))
+	event, e := s.TriggerOperator(ctx, o.Name, "mail:1", "first")
+	must(e)
+	other, e := s.TriggerOperator(ctx, o.Name, "mail:2", "second")
+	must(e)
+	wakes, e := s.OperatorWakeups(ctx, o.ID)
+	must(e)
+	if len(wakes) != 3 || wakes[0].ID != prior || wakes[0].EventID != "" || wakes[1].EventID != "mail:1" || wakes[2].ID != other.WakeID || wakes[2].Prompt != "second" {
+		t.Fatal(wakes)
+	}
+	must(s.EnqueueOperatorWakeMessage(ctx, wakes[1]))
+	mail, e := s.SessionInbox(ctx, -o.ID, false)
+	must(e)
+	if len(mail) != 0 {
+		t.Fatal("delivered during pause")
+	}
+	must(s.PauseOperator(ctx, o.ID, false, nil))
+	for range 2 {
+		must(s.EnqueueOperatorWakeMessage(ctx, wakes[1]))
+	}
+	mail, e = s.SessionInbox(ctx, -o.ID, false)
+	must(e)
+	if len(mail) != 1 {
+		t.Fatal(mail)
+	}
+	sid, e := s.ClaimOperatorSession(ctx, o.ID, Session{Harness: o.Harness})
+	must(e)
+	must(s.CompleteSessionLaunch(ctx, sid, Session{Multiplexer: "herdr"}))
+	must(s.UpdateSessionRuntime(ctx, sid, "ready", "test", "", "", false))
+	must(s.RegisterOperatorRunner(ctx, "fixture", os.Getpid()))
+	claimed, e := s.ClaimMessageNotification(ctx, -o.ID, mail[0].ID, "copilot_terminal")
+	must(e)
+	if !claimed {
+		t.Fatal("not claimed")
+	}
+	duplicate := func() {
+		got, e := s.TriggerOperator(ctx, o.Name, "mail:1", "first")
+		must(e)
+		if got.Status != "duplicate" || got.WakeID != event.WakeID {
+			t.Fatal(got)
+		}
+	}
+	duplicate()
+	claimed, e = s.ClaimMessageNotification(ctx, -o.ID, mail[0].ID, "copilot_terminal")
+	must(e)
+	if claimed {
+		t.Fatal("reclaimed uncertain notification")
+	}
+	must(s.MarkMessageNotified(ctx, -o.ID, mail[0].ID))
+	must(s.ReconcileOperatorReceipts(ctx))
+	duplicate()
+	wakes, e = s.OperatorWakeups(ctx, o.ID)
+	must(e)
+	if len(wakes) != 3 || wakes[1].State != "completed" || wakes[2].State != "pending" {
+		t.Fatal(wakes)
+	}
+}

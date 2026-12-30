@@ -34,6 +34,7 @@ var migrations = []migration{
 	{version: 14, name: "scheduled ticket prompts", apply: migrateTicketWakeups},
 	{version: 15, name: "fresh Operator conversations on scheduled wakes", apply: migrateFreshEachWake},
 	{version: 16, name: "scheduled Operator launch retry ownership", apply: migrateOperatorRetry},
+	{version: 17, name: "Operator event IDs", apply: migrateOperatorEvents},
 }
 
 // CurrentSchemaVersion is the newest SQLite migration understood by this build.

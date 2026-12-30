@@ -59,6 +59,7 @@ var commandHelp = map[string]string{
        kanbi operators create --name NAME --harness pi|codex|claude|copilot --cwd PATH [--instructions TEXT|--instructions-file PATH] [--schedule CRON|15m|hourly|daily --timezone ZONE --prompt TEXT]
        kanbi operators edit ID [--name NAME --cwd PATH --instructions TEXT|--instructions-file PATH --schedule CRON --timezone ZONE --prompt TEXT]
        kanbi operators open|run|pause|resume|stop|close|fresh|retry|delete ID
+       kanbi operators trigger ID|operator:ID|NAME --event-id KEY (--prompt TEXT | --stdin)
        kanbi operators wakeups list OPERATOR_ID
        kanbi operators wakeups create OPERATOR_ID --at RFC3339 --prompt TEXT
        kanbi operators wakeups cancel WAKEUP_ID
@@ -68,6 +69,8 @@ in the resolved config directory and are read again on every wake. Scheduling
 runs only while the board UI is open. Pause affects schedules, not messages or
 Run now. Stop interrupts a turn; close closes the tab. Fresh requires an explicit
 close first. Delete retires triggers/address and retains history and active tabs.
+Trigger durably queues one event per Operator and key, even while paused or offline.
+Use a unique name or stable ID. Output JSON reports queued or duplicate and wake_id.
 List/create/edit and wakeup list/create output JSON.
 `,
 	"messages": `Usage: kanbi messages recipients

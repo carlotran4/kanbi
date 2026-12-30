@@ -91,6 +91,58 @@ existing launch directory.
 
 The immutable harness can only be changed by deleting and recreating an Operator.
 
+## Trigger from a script
+
+A local script can submit an event without a recurring schedule. Your script
+detects the event and owns provider credentials, filtering and checkpoints.
+Kanbi only records the wake. No listener or background monitor is required.
+
+```sh
+kanbi operators trigger intake --event-id mail:42 --prompt 'New email received'
+
+# In a script, use a stable address and a source-specific identifier.
+printf '%s' 'New item in the support inbox' |
+  kanbi operators trigger operator:1 --event-id "support:${item_id:?}" --stdin
+```
+
+Use a positive numeric ID, `operator:ID`, or a unique live name (ASCII
+case-insensitive). Numeric targets and the `operator:` prefix are reserved
+for IDs. Prefer IDs for automation since names can change or be reused.
+An event ID is a single case-sensitive key scoped to the Operator. Include
+the source and account in it. Use 1–200 ASCII letters, digits or
+`._:/@+-`, starting with a letter or digit.
+
+A successful command prints JSON after commit, for example
+`{"operator_id":1,"wake_id":7,"status":"queued"}`. This confirms durable
+acceptance, not delivery. If the result is lost, repeat the same command.
+Identical retries return `duplicate` and the same wake ID, even after restart,
+delivery or cancellation. A changed prompt under the same key exits with an
+error. Advance your source checkpoint only after success. Distinct keys keep
+separate wakes and prompts. Filter noisy sources upstream.
+
+Supply exactly one of `--prompt TEXT` or `--stdin`. Input is nonblank UTF-8
+text up to 4096 bytes including any trailing newline. Only tab, CR and LF are
+allowed as control characters. Retries must match byte for byte. Use quoted
+arguments or stdin and never evaluate event text as shell code. Send a short
+summary or opaque reference. IDs and prompts persist in local history and
+may appear in backups, wake listings and the harness inbox. Keep secrets and
+private message bodies out. Treat event content as untrusted data and limit
+the actions allowed by standing instructions.
+
+The board processes events as independent one-time wakes. While closed or
+paused it retains them until opened or resumed. Removing cron only disables
+recurrence. Delete retires the address. Inspect `kanbi operators wakeups list 1`
+for event IDs, states and deferral errors. Cancel an unsent wake with
+`kanbi operators wakeups cancel 7`. A wake marked `queued` there has reached
+the mailbox. Completion tracks the notification receipt, not task completion.
+
+By default an event reuses the conversation. With Fresh each wake enabled,
+each event waits for the previous scheduled notification receipt and verified
+readiness before starting fresh. Busy or blocked sessions defer delivery.
+Without a recurring clock, a failed launch requires manual recovery. Inspect
+the attempt before `kanbi operators retry 1`. Duplicate submissions never clear
+failures or retry uncertain notifications.
+
 ## Wakeups and recovery
 
 ```sh
